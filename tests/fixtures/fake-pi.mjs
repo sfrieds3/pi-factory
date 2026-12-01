@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+// Stand-in for `pi --mode json`: behavior comes from FAKE_PI_SCRIPT (a JSON file of steps keyed by role).
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+const prompt = args[args.indexOf("--") + 1] ?? "";
+const role = prompt.startsWith("You are a strict code reviewer") ? "review" : "build";
+const script = JSON.parse(fs.readFileSync(process.env.FAKE_PI_SCRIPT, "utf8"));
+const counterFile = `${process.env.FAKE_PI_SCRIPT}.${role}.count`;
+const n = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, "utf8")) : 0;
+fs.writeFileSync(counterFile, String(n + 1));
+const step = script[role][Math.min(n, script[role].length - 1)];
+fs.appendFileSync(`${process.env.FAKE_PI_SCRIPT}.log`, JSON.stringify({ role, args, cwd: process.cwd(), push: process.env.GIT_CONFIG_KEY_0 }) + "\n");
+const emit = (record) => process.stdout.write(JSON.stringify(record) + "\n");
+emit({ type: "session", version: 3 });
+for (const [file, content] of Object.entries(step.write ?? {})) fs.writeFileSync(file, content);
+if (step.toolCall) emit({ type: "tool_execution_start", toolName: "bash", args: { command: step.toolCall } });
+for (const cost of step.costs ?? [0.01]) {
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: step.text ?? "done" }], usage: { cost: { total: cost } }, stopReason: "stop" } });
+  if (step.slow) await new Promise((r) => setTimeout(r, step.slow));
+}
+process.exit(step.exit ?? 0);

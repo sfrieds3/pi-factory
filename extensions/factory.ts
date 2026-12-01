@@ -1,0 +1,295 @@
+/**
+ * Pi front-end for the factory: `/factory` to queue, drain, and inspect jobs, a `factory_enqueue` tool so an agent
+ * can turn a conversation into a well-specified job, and a footer status while a drain runs.
+ *
+ * Drains run in the background inside this Pi process; each job's build and review are separate headless child Pi
+ * processes in their own worktree. Nothing is pushed or merged: finished jobs are local branches plus a brief.
+ */
+import * as fs from "node:fs";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { loadConfig } from "../src/config.ts";
+import { cancel, clean, drain, enqueue, retry, updateSpec } from "../src/factory.ts";
+import { mainCheckout, run } from "../src/git.ts";
+import { formatSpecText, normalizeSpec, parseSpecText, type Job, type JobStatus } from "../src/spec.ts";
+import { costToday, findJob, listJobs } from "../src/store.ts";
+
+const STATUS_KEY = "factory";
+const MESSAGE_TYPE = "factory";
+
+const STATUS_ORDER: JobStatus[] = ["building", "verifying", "reviewing", "queued", "needs-spec", "ready", "failed", "cancelled"];
+
+function line(job: Job): string {
+  const cost = job.result.costUsd ? ` $${job.result.costUsd.toFixed(2)}` : "";
+  const branch = job.result.branch && job.status === "ready" ? ` → ${job.result.branch}` : "";
+  return `${job.status.padEnd(10)} ${job.id}  ${job.spec.title}${cost}${branch}`;
+}
+
+export function formatList(jobs: Job[]): string {
+  if (!jobs.length) return "No factory jobs for this repo. Queue one with /factory add.";
+  return [...jobs].sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || a.createdAt.localeCompare(b.createdAt)).map(line).join("\n");
+}
+
+export function formatJob(job: Job): string {
+  const lines = [`${job.spec.title}`, `id: ${job.id}`, `status: ${job.status}`, `repo: ${job.repo}`];
+  if (job.source.type === "tdo") lines.push(`source: tdo ${job.source.ref}`);
+  if (job.result.branch) lines.push(`branch: ${job.result.branch}`);
+  if (job.result.worktree) lines.push(`worktree: ${job.result.worktree}`);
+  lines.push(`attempts: ${job.result.attempts}, cost: $${job.result.costUsd.toFixed(2)}`);
+  if (job.problems.length) lines.push("", "Spec problems:", ...job.problems.map((problem) => `- ${problem}`));
+  if (job.result.findings?.length) lines.push("", "Findings:", ...job.result.findings.map((finding) => `- ${finding}`));
+  if (job.result.failure) lines.push("", "Failure:", job.result.failure);
+  if (job.result.diffstat) lines.push("", job.result.diffstat);
+  if (job.result.briefPath) lines.push("", `brief: ${job.result.briefPath}`);
+  lines.push("", "History:", ...job.history.slice(-8).map((event) => `  ${event.at.slice(5, 16).replace("T", " ")} ${event.status}${event.note ? ` — ${event.note}` : ""}`));
+  return lines.join("\n");
+}
+
+const SUBCOMMANDS = ["add", "list", "show", "edit", "drain", "stop", "retry", "cancel", "clean", "from-tdo", "help"];
+
+const HELP = [
+  "/factory add [title]        write a job spec in the editor and queue it",
+  "/factory from-tdo [ref]     turn a tdo item into a job spec (opens the editor)",
+  "/factory list               jobs for this repo",
+  "/factory show <id>          details, findings, brief",
+  "/factory edit <id>          fix a needs-spec, failed, or queued job",
+  "/factory drain [n]          build queued jobs in the background (optionally only n)",
+  "/factory stop               stop the running drain; in-flight jobs go back to the queue",
+  "/factory retry <id>         give a failed job more attempts",
+  "/factory cancel <id>        cancel a job",
+  "/factory clean <id|ready|failed>  remove worktrees (ready jobs keep their branch)",
+].join("\n");
+
+export default function factoryExtension(pi: ExtensionAPI) {
+  // Factory children are plain Pi sessions; never let them start factories of their own.
+  if (process.env.PI_FACTORY_CHILD === "1") return;
+
+  let draining: { controller: AbortController; repo: string; progress: Map<string, string> } | undefined;
+
+  function renderStatus(ctx: ExtensionContext): void {
+    if (!ctx.hasUI) return;
+    if (!draining) {
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
+    const entries = [...draining.progress.entries()];
+    const current = entries.length ? entries.map(([id, text]) => `${id.split("-").slice(1, -1).join("-").slice(0, 16)}: ${text.slice(0, 40)}`).join(" · ") : "starting";
+    ctx.ui.setStatus(STATUS_KEY, `🏭 ${current}`);
+  }
+
+  function report(job: Job): void {
+    const verdict = job.status === "ready" ? (job.result.findings?.length ? "ready (needs a manual look)" : "ready") : job.status;
+    const text = [`Factory job ${verdict}: ${job.spec.title}`, `id: ${job.id}`, ...(job.result.branch && job.status === "ready" ? [`branch: ${job.result.branch} (local, not pushed)`] : []), ...(job.result.briefPath ? [`brief: ${job.result.briefPath}`] : []), ...(job.result.failure ? [`why: ${job.result.failure.split("\n")[0]}`] : []), `cost: $${job.result.costUsd.toFixed(2)}`].join("\n");
+    // Displayed, but not a turn trigger: the person decides what to do with the result.
+    pi.sendMessage({ customType: MESSAGE_TYPE, content: text, display: true, details: { jobId: job.id, status: job.status } }, { triggerTurn: false });
+  }
+
+  async function repoFor(ctx: ExtensionContext): Promise<string> {
+    return mainCheckout(ctx.cwd);
+  }
+
+  async function startDrain(ctx: ExtensionContext, limit?: number): Promise<string> {
+    const repo = await repoFor(ctx);
+    if (draining) return `A drain is already running for ${draining.repo}. /factory stop first.`;
+    const config = loadConfig(repo);
+    const queued = listJobs({ repo, statuses: ["queued"] }).length;
+    if (!queued) return "Nothing queued.";
+    const controller = new AbortController();
+    const state = { controller, repo, progress: new Map<string, string>() };
+    draining = state;
+    renderStatus(ctx);
+    void drain({
+      repo,
+      config,
+      limit,
+      signal: controller.signal,
+      deps: {
+        runChild: (await import("../src/child.ts")).runChild,
+        onProgress: (job, text) => {
+          state.progress.set(job.id, text);
+          renderStatus(ctx);
+        },
+      },
+      onJobDone: (job) => {
+        state.progress.delete(job.id);
+        renderStatus(ctx);
+        report(job);
+      },
+      onNote: (text) => ctx.hasUI && ctx.ui.notify(text, "info"),
+    })
+      .then((summary) => {
+        if (ctx.hasUI) {
+          const ready = summary.finished.filter((job) => job.status === "ready").length;
+          const failed = summary.finished.filter((job) => job.status === "failed").length;
+          ctx.ui.notify([`Factory drain finished: ${ready} ready, ${failed} failed, $${costToday().toFixed(2)} spent today.`, ...summary.skipped].join("\n"), failed ? "warning" : "info");
+        }
+      })
+      .catch((error) => ctx.hasUI && ctx.ui.notify(`Factory drain crashed: ${(error as Error).message}`, "error"))
+      .finally(() => {
+        if (draining === state) draining = undefined;
+        renderStatus(ctx);
+      });
+    return `Draining ${limit ? `up to ${limit} of ` : ""}${queued} queued job(s), ${config.maxConcurrent} at a time; budget $${config.maxCostUsdPerJob}/job, $${config.maxCostUsdPerDay}/day ($${costToday().toFixed(2)} spent today). Results arrive here as jobs finish.`;
+  }
+
+  async function editSpec(ctx: ExtensionContext, title: string, initial: string): Promise<ReturnType<typeof parseSpecText> | undefined> {
+    let text = initial;
+    for (;;) {
+      const edited = await ctx.ui.editor(title, text);
+      if (edited === undefined || !edited.trim()) return undefined;
+      try {
+        return parseSpecText(edited);
+      } catch (error) {
+        ctx.ui.notify(`${(error as Error).message}`, "error");
+        text = edited;
+      }
+    }
+  }
+
+  function describeQueued(job: Job): string {
+    return job.status === "needs-spec" ? `Saved ${job.id} as needs-spec:\n${job.problems.map((problem) => `- ${problem}`).join("\n")}\nFix it with /factory edit ${job.id}.` : `Queued ${job.id}. Run /factory drain to build it.`;
+  }
+
+  async function tdoSpec(ctx: ExtensionContext, ref: string | undefined): Promise<{ text: string; ref: string } | undefined> {
+    let chosen = ref?.trim();
+    if (!chosen) {
+      const listed = await run("tdo", ["ls", "--json", "-n", "50"], { cwd: ctx.cwd });
+      if (listed.code !== 0) throw new Error(`tdo ls failed: ${listed.stderr.trim() || "is tdo installed?"}`);
+      const items = JSON.parse(listed.stdout) as { id: number; title: string; status: string }[];
+      const open = items.filter((item) => item.status === "open");
+      if (!open.length) throw new Error("No open tdo items for this project.");
+      const labels = open.map((item) => `#${item.id} ${item.title}`);
+      const picked = await ctx.ui.select("Turn which tdo item into a factory job?", labels);
+      if (!picked) return undefined;
+      chosen = String(open[labels.indexOf(picked)].id);
+    }
+    const shown = await run("tdo", ["show", chosen, "--json"], { cwd: ctx.cwd });
+    if (shown.code !== 0) throw new Error(`tdo show ${chosen} failed: ${shown.stderr.trim()}`);
+    const item = JSON.parse(shown.stdout) as { id: number; title: string; body: string | null; fileRef: string | null; notes?: { text?: string }[] };
+    const goal = [item.body ?? "", item.fileRef ? `Relevant location: ${item.fileRef}` : "", ...(item.notes ?? []).map((note) => (note.text ? `Note: ${note.text}` : ""))].filter(Boolean).join("\n\n");
+    return { text: formatSpecText({ title: item.title, goal }), ref: chosen.replace(/^#/, "") };
+  }
+
+  pi.on("session_shutdown", async () => {
+    draining?.controller.abort();
+  });
+
+  pi.registerCommand("factory", {
+    description: "Local AI factory: queue specs, build them in worktrees with child Pi agents, get back reviewed branches",
+    getArgumentCompletions: (prefix) => {
+      if (prefix.includes(" ")) return null;
+      return SUBCOMMANDS.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
+    },
+    handler: async (args, ctx) => {
+      const [sub = "list", ...restParts] = args.trim().split(/\s+/).filter(Boolean);
+      const rest = restParts.join(" ");
+      const notify = (text: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(text, level);
+      try {
+        const repo = await repoFor(ctx);
+        const needJob = () => {
+          if (!rest) throw new Error(`Usage: /factory ${sub} <id>`);
+          const job = findJob(rest, repo);
+          if (!job) throw new Error(`No job matching "${rest}" in this repo.`);
+          return job;
+        };
+        switch (sub) {
+          case "help":
+            return notify(HELP);
+          case "list":
+          case "ls":
+            return notify(formatList(listJobs({ repo })));
+          case "show":
+            return notify(formatJob(needJob()));
+          case "add": {
+            const spec = await editSpec(ctx, "Factory job spec", formatSpecText({ title: rest }));
+            if (!spec) return notify("Cancelled.");
+            return notify(describeQueued(await enqueue(ctx.cwd, spec)));
+          }
+          case "from-tdo": {
+            const draft = await tdoSpec(ctx, rest || undefined);
+            if (!draft) return notify("Cancelled.");
+            const spec = await editSpec(ctx, `Factory job from tdo #${draft.ref}`, draft.text);
+            if (!spec) return notify("Cancelled.");
+            const job = await enqueue(ctx.cwd, spec, { type: "tdo", ref: draft.ref });
+            return notify(describeQueued(job));
+          }
+          case "edit": {
+            const job = needJob();
+            const spec = await editSpec(ctx, `Edit ${job.id}`, formatSpecText(job.spec));
+            if (!spec) return notify("Cancelled.");
+            return notify(describeQueued(await updateSpec(job, spec)));
+          }
+          case "drain": {
+            const limit = rest ? Number.parseInt(rest, 10) : undefined;
+            if (rest && !(limit! > 0)) throw new Error("Usage: /factory drain [n]");
+            return notify(await startDrain(ctx, limit));
+          }
+          case "stop":
+            if (!draining) return notify("No drain is running.");
+            draining.controller.abort();
+            return notify("Stopping the drain; in-flight jobs go back to the queue.");
+          case "retry":
+            return notify(`Requeued ${retry(needJob()).id}. Run /factory drain.`);
+          case "cancel":
+            return notify(`Cancelled ${cancel(needJob()).id}.`);
+          case "clean": {
+            const targets = rest === "ready" || rest === "failed" ? listJobs({ repo, statuses: [rest] }).filter((job) => job.result.worktree) : [needJob()];
+            if (!targets.length) return notify("Nothing to clean.");
+            if (!(await ctx.ui.confirm("Remove factory worktrees", `${targets.map((job) => `${job.id} (${job.status})`).join("\n")}\n\nReady jobs keep their branch; others lose branch and worktree.`))) return notify("Cancelled.");
+            for (const job of targets) await clean(job, { keepBranch: job.status === "ready" });
+            return notify(`Cleaned ${targets.length} job(s).`);
+          }
+          default:
+            return notify(`Unknown subcommand "${sub}".\n${HELP}`, "warning");
+        }
+      } catch (error) {
+        notify((error as Error).message, "error");
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_enqueue",
+    label: "Factory enqueue",
+    description: "Queue a well-specified coding job for the local factory. The factory later builds it unattended in its own git worktree with a child Pi agent, runs the verify commands, reviews the diff against the acceptance criteria, and leaves a local branch for the user. Jobs missing a concrete goal, acceptance criteria, or verify commands are saved as needs-spec instead of queued.",
+    promptSnippet: "Queue a concrete, verifiable coding job for the unattended local factory (/factory).",
+    promptGuidelines: [
+      "Use factory_enqueue only when the user asks to queue, park for the factory, or batch work for unattended building; it does not build anything immediately.",
+      "Write a spec someone with no access to this conversation could build: the goal with file paths and context, checkable acceptance criteria, and verify commands that exit 0 only when the change works.",
+      "After queuing, tell the user the job id and that /factory drain builds it; do not start a drain yourself unless asked.",
+    ],
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    parameters: Type.Object({
+      title: Type.String({ description: "Short imperative title." }),
+      goal: Type.String({ description: "What to change and why, with the relevant files and context. Self-contained." }),
+      acceptance: Type.Array(Type.String(), { description: "Checkable statements that must be true when done." }),
+      verify: Type.Array(Type.String(), { description: "Shell commands run in the worktree; all must exit 0." }),
+      setup: Type.Optional(Type.Array(Type.String(), { description: "Commands run once in a fresh worktree, e.g. installing dependencies." })),
+      paths: Type.Optional(Type.Array(Type.String(), { description: "Repo-relative paths the change must stay inside." })),
+      base: Type.Optional(Type.String({ description: "Git ref to branch from; defaults to origin's default branch." })),
+      maxCostUsd: Type.Optional(Type.Number({ description: "Spend cap for this job in USD; defaults to the factory config." })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const job = await enqueue(ctx.cwd, normalizeSpec(params as Record<string, unknown>), { type: "tool" });
+      const text = describeQueued(job);
+      return { content: [{ type: "text" as const, text }], details: { jobId: job.id, status: job.status, problems: job.problems } };
+    },
+    renderCall(args, theme) {
+      return new Text(theme.fg("toolTitle", theme.bold("factory_enqueue ")) + theme.fg("muted", String(args.title ?? "")), 0, 0);
+    },
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (!ctx.hasUI) return;
+    try {
+      const repo = await mainCheckout(ctx.cwd);
+      if (!fs.existsSync(repo)) return;
+      const ready = listJobs({ repo, statuses: ["ready"] }).length;
+      const queued = listJobs({ repo, statuses: ["queued"] }).length;
+      if (ready || queued) ctx.ui.setStatus(STATUS_KEY, `🏭 ${ready} ready · ${queued} queued`);
+    } catch {
+      // not a git repo
+    }
+  });
+}
