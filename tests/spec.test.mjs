@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatSpecText, normalizeSpec, parseSpecText, slugify, triage } from "../src/spec.ts";
 import { outOfScope } from "../src/git.ts";
-import { parseVerdict, verdictFindings } from "../src/prompts.ts";
+import { parseVerdict, verdictFindings, expandCommands } from "../src/pipeline.ts";
 import { extractJson, buildChildArgs } from "../src/child.ts";
 
 const TEXT = `title: Add a greeting helper
 verify: node --test
 verify: pnpm lint
 paths: src/greet
+pipeline: careful
 maxCostUsd: 2
 ---
 Add a greet(name) helper in src/greet/index.js that returns "hello, <name>".
@@ -24,6 +25,7 @@ test("parses the editor format", () => {
   assert.deepEqual(spec.verify, ["node --test", "pnpm lint"]);
   assert.deepEqual(spec.paths, ["src/greet"]);
   assert.equal(spec.maxCostUsd, 2);
+  assert.equal(spec.pipeline, "careful");
   assert.match(spec.goal, /^Add a greet/);
   assert.deepEqual(spec.acceptance, ['greet("demo") returns "hello, demo"', "has a unit test"]);
   assert.deepEqual(triage(spec), []);
@@ -57,6 +59,17 @@ test("scope check", () => {
   assert.deepEqual(outOfScope(["src/a.ts", "src/b/c.ts", "README.md"], ["src/", "docs"]), ["README.md"]);
   assert.deepEqual(outOfScope(["anything"], []), []);
   assert.deepEqual(outOfScope(["srcx/a.ts"], ["src"]), ["srcx/a.ts"]);
+});
+
+test("triage honors spec.require", () => {
+  const spec = normalizeSpec({ title: "x", goal: "a goal that is long enough to pass" });
+  assert.deepEqual(triage(spec, ["goal"]), []);
+  assert.equal(triage(spec).length, 2);
+});
+
+test("command steps expand the spec's verify and setup lists", () => {
+  const job = { spec: { verify: ["a", "b"], setup: [] } };
+  assert.deepEqual(expandCommands(["pre", "{{spec.verify}}", "{{spec.setup}}", "post"], job), ["pre", "a", "b", "post"]);
 });
 
 test("slugify", () => {

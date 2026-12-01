@@ -13,6 +13,7 @@ const extension = await createJiti(import.meta.url).import("../extensions/factor
 function harness({ editorText } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-ext-")));
   process.env.PI_FACTORY_DIR = path.join(dir, "state");
+  process.env.PI_AGENT_DIR = path.join(dir, "agent");
   const repo = path.join(dir, "demo-app");
   fs.mkdirSync(repo);
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
@@ -72,6 +73,17 @@ test("the tool parks a vague spec as needs-spec", async () => {
   const result = await h.tools[0].execute("call-1", { title: "make it better", goal: "", acceptance: [], verify: [] }, undefined, undefined, h.ctx);
   assert.equal(result.details.status, "needs-spec");
   assert.match(result.content[0].text, /needs-spec/);
+});
+
+test("/factory check describes the built-in default and /factory init creates .factory/", async () => {
+  const h = harness();
+  const command = h.commands.get("factory");
+  await command.handler("check", h.ctx);
+  assert.match(h.notifications.at(-1).message, /built-in default[\s\S]*pipeline default \(default\)[\s\S]*review: agent reviewer \(verdict\)/);
+  await command.handler("init", h.ctx);
+  assert.ok(fs.existsSync(path.join(h.repo, ".factory", "factory.yaml")));
+  await command.handler("check", h.ctx);
+  assert.match(h.notifications.at(-1).message, /trusted: no/);
 });
 
 test("completions list subcommands", () => {

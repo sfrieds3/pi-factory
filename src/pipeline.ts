@@ -1,28 +1,86 @@
 /**
- * The conveyor belt for one job: worktree → setup → build → commit → scope check → verify → review, retrying the
- * build with the findings up to maxAttempts, then writing a brief and leaving a local branch for a person to review.
- * Nothing is pushed or merged.
+ * The step engine. A job walks its pipeline from .factory/factory.yaml: each step runs, yields pass / fail / error,
+ * and the step's `on` map names the next step or a terminal (done → ready, failed). Findings from a failing step are
+ * handed to whatever runs next through {{findings}}, which is how fix loops are expressed in YAML.
+ *
+ * Loops are bounded twice: per step (maxRuns) and per job (limits.maxSteps), plus the per-job cost cap.
+ * Nothing is pushed or merged; a finished job is a local branch and a brief.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { runChild, extractJson, type ChildOptions, type ChildResult } from "./child.ts";
-import type { FactoryConfig } from "./config.ts";
-import { changedFiles, commitAll, createWorktree, diffstat, diffText, outOfScope, run, noPushEnv } from "./git.ts";
-import { buildPrompt, fixPrompt, parseVerdict, reviewPrompt, verdictFindings, REVIEW_TOOLS } from "./prompts.ts";
+import { extractJson, runChild, type ChildOptions, type ChildResult } from "./child.ts";
+import { SPEC_COMMAND_LISTS, type AgentStep, type CommandStep, type FactoryDefinition, type Outcome, type Pipeline, type Step } from "./definition.ts";
+import { changedFiles, commitAll, createWorktree, diffstat, diffText, noPushEnv, outOfScope, run } from "./git.ts";
+import type { EffectiveLimits } from "./limits.ts";
 import { slugify, type Job } from "./spec.ts";
 import { runsDir, saveJob, setStatus } from "./store.ts";
+import { renderTemplate, type TemplateVar } from "./template.ts";
+import { workerArgs } from "./workers.ts";
 
 export type PipelineDeps = {
   runChild: (options: ChildOptions) => Promise<ChildResult>;
   onProgress?: (job: Job, text: string) => void;
-  piCommand?: string;
 };
 
 export const defaultDeps: PipelineDeps = { runChild };
 
-type CommandOutcome = { ok: boolean; log: string; failed?: string };
+export type StepResult = { outcome: Outcome; findings: string[]; output?: string; note?: string };
 
-async function runCommands(commands: string[], cwd: string, timeoutMs: number, logFile: string, signal?: AbortSignal): Promise<CommandOutcome> {
+type Context = { job: Job; definition: FactoryDefinition; pipeline: Pipeline; limits: EffectiveLimits; deps: PipelineDeps; signal?: AbortSignal; dir: string };
+
+const DEFAULT_AGENT_TIMEOUT_MINUTES = 30;
+
+/** Appended to every verdict step so the engine can parse the result whatever the prompt says. */
+export const VERDICT_CONTRACT = [
+  "",
+  "## Verdict format",
+  "End your reply with exactly one fenced json block:",
+  "```json",
+  '{"pass": true, "criteria": [{"criterion": "...", "met": true, "evidence": "file:line or reason"}], "issues": ["blocking problem, if any"]}',
+  "```",
+  "`pass` is true only when every criterion is met and there are no blocking issues.",
+].join("\n");
+
+export const UNATTENDED_RULES = [
+  "",
+  "## Factory rules",
+  "- You are running unattended in a dedicated git worktree created for this job. Nobody will answer questions; make reasonable decisions and note them.",
+  "- Do not push, open pull requests, create other worktrees, or switch branches. Pushes are disabled.",
+  "- The factory commits what you leave in the worktree.",
+].join("\n");
+
+export type Verdict = { pass: boolean; criteria: { criterion: string; met: boolean; evidence?: string }[]; issues: string[] };
+
+export function parseVerdict(value: unknown): Verdict | undefined {
+  const raw = value as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== "object" || typeof raw.pass !== "boolean") return undefined;
+  const criteria = Array.isArray(raw.criteria)
+    ? raw.criteria.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object").map((entry) => ({ criterion: String(entry.criterion ?? ""), met: entry.met === true, evidence: typeof entry.evidence === "string" ? entry.evidence : undefined }))
+    : [];
+  const issues = Array.isArray(raw.issues) ? raw.issues.filter((issue): issue is string => typeof issue === "string" && !!issue.trim()) : [];
+  // Never trust a pass that contradicts its own details.
+  return { pass: raw.pass && criteria.every((entry) => entry.met) && !issues.length, criteria, issues };
+}
+
+export function verdictFindings(verdict: Verdict): string[] {
+  return [...verdict.criteria.filter((entry) => !entry.met).map((entry) => `Acceptance criterion not met: ${entry.criterion}${entry.evidence ? ` (${entry.evidence})` : ""}`), ...verdict.issues.map((issue) => `Review issue: ${issue}`)];
+}
+
+export function worktreePaths(job: Job, branchPrefix: string): { branch: string; worktree: string } {
+  const slug = `${slugify(job.spec.title, 32)}-${job.id.slice(-4)}`;
+  return { branch: `${branchPrefix}${slug}`, worktree: path.join(job.repo, ".worktrees", `factory-${slug}`) };
+}
+
+function remainingBudget(ctx: Context): number {
+  return Math.min(ctx.job.spec.maxCostUsd ?? Infinity, ctx.limits.maxCostUsdPerJob) - ctx.job.result.costUsd;
+}
+
+function fail(job: Job, reason: string): Job {
+  job.result.failure = reason;
+  return setStatus(job, "failed", reason.split("\n")[0].slice(0, 200));
+}
+
+async function runCommands(commands: string[], cwd: string, timeoutMs: number, logFile: string, signal?: AbortSignal): Promise<{ ok: boolean; log: string; failed?: string }> {
   let log = "";
   for (const command of commands) {
     const result = await run("/bin/sh", ["-c", command], { cwd, timeoutMs, env: noPushEnv(), signal });
@@ -35,177 +93,216 @@ async function runCommands(commands: string[], cwd: string, timeoutMs: number, l
   return { ok: true, log };
 }
 
-export function worktreePaths(job: Job, config: FactoryConfig): { branch: string; worktree: string } {
-  const suffix = job.id.slice(-4);
-  const slug = `${slugify(job.spec.title, 32)}-${suffix}`;
-  return { branch: `${config.branchPrefix}${slug}`, worktree: path.join(job.repo, ".worktrees", `factory-${slug}`) };
+/** Expand whole-item "{{spec.verify}}" / "{{spec.setup}}" entries into the job's own commands. */
+export function expandCommands(commands: string[], job: Job): string[] {
+  return commands.flatMap((command) => (command === SPEC_COMMAND_LISTS[0] ? job.spec.verify : command === SPEC_COMMAND_LISTS[1] ? job.spec.setup : [command]));
 }
 
-function remainingBudget(job: Job, config: FactoryConfig): number {
-  return (job.spec.maxCostUsd ?? config.maxCostUsdPerJob) - job.result.costUsd;
+function resolver(ctx: Context, stepName: string) {
+  const { job } = ctx;
+  return async (name: TemplateVar) => {
+    const worktree = job.result.worktree!;
+    const base = job.result.baseCommit!;
+    switch (name) {
+      case "spec.title": return job.spec.title;
+      case "spec.goal": return job.spec.goal;
+      case "spec.acceptance": return job.spec.acceptance;
+      case "spec.verify": return job.spec.verify.map((command) => `\`${command}\``);
+      case "spec.setup": return job.spec.setup.map((command) => `\`${command}\``);
+      case "spec.paths": return job.spec.paths;
+      case "findings": return job.result.findings ?? [];
+      case "lastOutput": return job.result.lastOutput ?? "";
+      case "diff": return diffText(worktree, base);
+      case "diffstat": return diffstat(worktree, base);
+      case "changedFiles": return changedFiles(worktree, base);
+      case "run": return job.progress.stepRuns[stepName] ?? 0;
+      case "step": return stepName;
+      case "pipeline": return ctx.pipeline.name;
+      case "job.id": return job.id;
+      case "branch": return job.result.branch;
+      case "worktree": return worktree;
+      case "base": return base;
+    }
+  };
 }
 
-function fail(job: Job, reason: string): Job {
-  job.result.failure = reason;
-  return setStatus(job, "failed", reason.split("\n")[0].slice(0, 200));
+async function runAgentStep(ctx: Context, step: AgentStep): Promise<StepResult> {
+  const { job, definition, deps, dir } = ctx;
+  const worker = definition.workers[step.worker];
+  const worktree = job.result.worktree!;
+  const runNo = job.progress.stepRuns[step.name];
+  const budget = Math.min(remainingBudget(ctx), worker.maxCostUsd ?? Infinity);
+  const prompt = (await renderTemplate(step.prompt, resolver(ctx, step.name))) + UNATTENDED_RULES + (step.outcome === "verdict" ? `\n${VERDICT_CONTRACT}` : "");
+  fs.writeFileSync(path.join(dir, `${step.name}-${runNo}.prompt.md`), prompt, { mode: 0o600 });
+  const result = await deps.runChild({
+    cwd: worktree,
+    prompt,
+    sessionPath: path.join(dir, `${step.name}-${runNo}.jsonl`),
+    logPath: path.join(dir, `${step.name}-${runNo}.events.jsonl`),
+    model: step.model ?? worker.model,
+    thinking: step.thinking ?? worker.thinking,
+    tools: worker.tools,
+    extraArgs: workerArgs(worker),
+    maxCostUsd: Math.max(budget, 0.01),
+    timeoutMs: (worker.timeoutMinutes ?? DEFAULT_AGENT_TIMEOUT_MINUTES) * 60_000,
+    signal: ctx.signal,
+    onProgress: (text) => deps.onProgress?.(job, `${step.name}: ${text}`),
+  });
+  job.result.costUsd += result.costUsd;
+  if (result.text) job.result.lastOutput = result.text;
+  saveJob(job);
+  if (result.stopped === "aborted") throw new AbortedError();
+  if (result.stopped === "budget") return { outcome: "error", findings: [`Step ${step.name} stopped at the cost cap ($${job.result.costUsd.toFixed(2)} spent).`] };
+  if (!result.ok) return { outcome: "error", findings: [`Step ${step.name}: the agent stopped early (${result.stopped ?? "error"}): ${result.error ?? ""}`.trim()] };
+
+  if (step.commit) job.result.commit = await commitAll(worktree, `factory(${step.name}): ${job.spec.title}\n\nRun ${runNo} of step ${step.name}, factory job ${job.id}.`);
+  if (step.requireChanges && !(await changedFiles(worktree, job.result.baseCommit!)).length) return { outcome: "fail", findings: [`Step ${step.name} made no changes. Implement the goal.`] };
+  if (step.outcome === "completion") return { outcome: "pass", findings: [], output: result.text };
+  const verdict = parseVerdict(extractJson(result.text));
+  if (!verdict) return { outcome: "error", findings: [`Step ${step.name} gave no usable verdict. Review manually.`], output: result.text };
+  return verdict.pass ? { outcome: "pass", findings: [], output: result.text } : { outcome: "fail", findings: verdictFindings(verdict), output: result.text };
 }
 
-export async function runJob(job: Job, config: FactoryConfig, deps: PipelineDeps = defaultDeps, signal?: AbortSignal): Promise<Job> {
+async function runCommandStep(ctx: Context, step: CommandStep): Promise<StepResult> {
+  const commands = expandCommands(step.run, ctx.job);
+  if (!commands.length) return { outcome: "pass", findings: [], note: "no commands after expansion" };
+  const timeout = (step.timeoutMinutes ?? ctx.limits.commandTimeoutMinutes) * 60_000;
+  const result = await runCommands(commands, ctx.job.result.worktree!, timeout, path.join(ctx.dir, `${step.name}-${ctx.job.progress.stepRuns[step.name]}.log`), ctx.signal);
+  if (ctx.signal?.aborted) throw new AbortedError();
+  return result.ok ? { outcome: "pass", findings: [], output: result.log } : { outcome: "fail", findings: [`Step ${step.name} failed: ${result.failed}`], output: result.log };
+}
+
+async function runScopeStep(ctx: Context, step: Step): Promise<StepResult> {
+  const files = await changedFiles(ctx.job.result.worktree!, ctx.job.result.baseCommit!);
+  const strays = outOfScope(files, ctx.job.spec.paths);
+  return strays.length ? { outcome: "fail", findings: [`Step ${step.name}: changed files outside the allowed scope (${ctx.job.spec.paths.join(", ")}): ${strays.join(", ")}. Revert them.`] } : { outcome: "pass", findings: [] };
+}
+
+class AbortedError extends Error {}
+
+async function prepareWorktree(ctx: Context): Promise<Job | undefined> {
+  const { job, definition, limits, dir } = ctx;
+  if (job.result.worktree && fs.existsSync(job.result.worktree)) return undefined;
+  const { branch, worktree } = worktreePaths(job, limits.branchPrefix);
+  try {
+    await createWorktree(job.repo, branch, worktree, job.result.baseCommit!);
+  } catch (error) {
+    return fail(job, `Could not create the worktree: ${(error as Error).message}`);
+  }
+  Object.assign(job.result, { branch, worktree });
+  saveJob(job);
+  const setup = [...definition.setup, ...job.spec.setup];
+  if (setup.length) {
+    ctx.deps.onProgress?.(job, "setup");
+    const result = await runCommands(setup, worktree, limits.commandTimeoutMinutes * 60_000, path.join(dir, "setup.log"), ctx.signal);
+    if (ctx.signal?.aborted) throw new AbortedError();
+    if (!result.ok) return fail(job, `Setup failed: ${result.failed}`);
+  }
+  return undefined;
+}
+
+export async function runJob(job: Job, definition: FactoryDefinition, limits: EffectiveLimits, deps: PipelineDeps = defaultDeps, signal?: AbortSignal): Promise<Job> {
+  const pipeline = definition.pipelines[job.progress.pipeline];
+  if (!pipeline) return fail(job, `Pipeline "${job.progress.pipeline}" is not defined in ${definition.root}.`);
   const dir = runsDir(job.id);
   fs.mkdirSync(dir, { recursive: true });
-  const progress = (text: string) => deps.onProgress?.(job, text);
-  const commandTimeout = config.commandTimeoutMinutes * 60_000;
-  const buildTimeout = (job.spec.timeoutMinutes ?? config.timeoutMinutes) * 60_000;
+  const ctx: Context = { job, definition, pipeline, limits, deps, signal, dir };
+  try {
+    const failed = await prepareWorktree(ctx);
+    if (failed) return failed;
+    job.progress.step ??= pipeline.start;
+    setStatus(job, "running", `step ${job.progress.step}`);
 
-  // Worktree: created once; a retry after a crash reuses it.
-  if (!job.result.worktree || !fs.existsSync(job.result.worktree)) {
-    const { branch, worktree } = worktreePaths(job, config);
-    try {
-      await createWorktree(job.repo, branch, worktree, job.result.baseCommit!);
-    } catch (error) {
-      return fail(job, `Could not create the worktree: ${(error as Error).message}`);
+    for (;;) {
+      if (signal?.aborted) throw new AbortedError();
+      const stepName = job.progress.step!;
+      const step = pipeline.steps[stepName];
+      if (!step) return fail(job, `Step "${stepName}" is not in pipeline ${pipeline.name} (did .factory/ change?).`);
+      if (job.progress.totalRuns >= limits.maxSteps) return fail(job, `Hit limits.maxSteps (${limits.maxSteps}) at step ${stepName}.\n${(job.result.findings ?? []).map((finding) => `- ${finding}`).join("\n")}`);
+      if ((job.progress.stepRuns[stepName] ?? 0) >= step.maxRuns) return fail(job, `Step ${stepName} reached maxRuns (${step.maxRuns}).\n${(job.result.findings ?? []).map((finding) => `- ${finding}`).join("\n")}`);
+      if (remainingBudget(ctx) <= 0) return fail(job, `Spent the job budget ($${job.result.costUsd.toFixed(2)}).`);
+
+      if (step.type === "gate") {
+        // Park here until a person approves or rejects; the drain moves on to other jobs.
+        job.progress.waitingMessage = step.message;
+        await writeBrief(job, pipeline);
+        return setStatus(job, "waiting", `gate ${stepName}: ${step.message}`);
+      }
+
+      job.progress.stepRuns[stepName] = (job.progress.stepRuns[stepName] ?? 0) + 1;
+      job.progress.totalRuns++;
+      saveJob(job);
+      deps.onProgress?.(job, stepName);
+      const result = step.type === "agent" ? await runAgentStep(ctx, step) : step.type === "command" ? await runCommandStep(ctx, step) : await runScopeStep(ctx, step);
+      const next = advance(job, step, result);
+      if (next === "done") {
+        await writeBrief(job, pipeline);
+        return setStatus(job, "ready", job.result.findings?.length ? "ready; needs a manual look" : "ready for review");
+      }
+      if (next === "failed") return fail(job, `Step ${stepName} → failed (${result.outcome}).\n${result.findings.map((finding) => `- ${finding}`).join("\n")}`);
     }
-    Object.assign(job.result, { branch, worktree });
-    saveJob(job);
-    if (job.spec.setup.length) {
-      progress("setup");
-      const setup = await runCommands(job.spec.setup, worktree, commandTimeout, path.join(dir, "setup.log"), signal);
-      if (!setup.ok) return fail(job, `Setup failed: ${setup.failed}`);
-    }
+  } catch (error) {
+    if (error instanceof AbortedError || signal?.aborted) return setStatus(job, "queued", "drain stopped; will resume at this step");
+    throw error;
   }
-  const worktree = job.result.worktree!;
-  const base = job.result.baseCommit!;
-  let findings = job.result.findings ?? [];
-
-  while (job.result.attempts < config.maxAttempts) {
-    if (signal?.aborted) return setStatus(job, "queued", "drain stopped; will resume");
-    const budget = remainingBudget(job, config);
-    if (budget <= 0) return fail(job, `Spent the job budget ($${job.result.costUsd.toFixed(2)}).`);
-    job.result.attempts++;
-    const attempt = job.result.attempts;
-    setStatus(job, "building", `attempt ${attempt}`);
-    progress(`build attempt ${attempt}`);
-
-    const build = await deps.runChild({
-      cwd: worktree,
-      prompt: attempt === 1 || !findings.length ? buildPrompt(job.spec) : fixPrompt(job.spec, attempt, findings),
-      sessionPath: path.join(dir, `build-${attempt}.jsonl`),
-      logPath: path.join(dir, `build-${attempt}.events.jsonl`),
-      model: job.spec.model ?? config.buildModel,
-      thinking: config.buildThinking,
-      maxCostUsd: budget,
-      timeoutMs: buildTimeout,
-      signal,
-      piCommand: deps.piCommand,
-      onProgress: (text) => progress(`build: ${text}`),
-    });
-    job.result.costUsd += build.costUsd;
-    saveJob(job);
-    if (build.stopped === "aborted") return setStatus(job, "queued", "drain stopped; will resume");
-    if (build.stopped === "budget") return fail(job, `Stopped at the job budget ($${job.result.costUsd.toFixed(2)}).`);
-    if (!build.ok) {
-      findings = [`The build agent stopped early (${build.stopped ?? "error"}): ${build.error ?? ""}`.trim()];
-      job.result.findings = findings;
-      saveJob(job);
-      continue;
-    }
-
-    job.result.commit = await commitAll(worktree, `factory: ${job.spec.title}\n\nAttempt ${attempt} of factory job ${job.id}.`);
-    const files = await changedFiles(worktree, base);
-    if (!files.length) {
-      findings = ["The attempt made no changes. Implement the goal."];
-      job.result.findings = findings;
-      saveJob(job);
-      continue;
-    }
-    const strays = outOfScope(files, job.spec.paths);
-    if (strays.length) {
-      findings = [`Changed files outside the allowed scope (${job.spec.paths.join(", ")}): ${strays.join(", ")}. Revert them.`];
-      job.result.findings = findings;
-      saveJob(job);
-      continue;
-    }
-
-    setStatus(job, "verifying", `attempt ${attempt}`);
-    progress("verify");
-    const verify = await runCommands(job.spec.verify, worktree, commandTimeout, path.join(dir, `verify-${attempt}.log`), signal);
-    if (!verify.ok) {
-      findings = [`Verification failed: ${verify.failed}`];
-      job.result.findings = findings;
-      saveJob(job);
-      continue;
-    }
-
-    setStatus(job, "reviewing", `attempt ${attempt}`);
-    progress("review");
-    const review = await deps.runChild({
-      cwd: worktree,
-      prompt: reviewPrompt(job.spec, await diffText(worktree, base), verify.log),
-      sessionPath: path.join(dir, `review-${attempt}.jsonl`),
-      logPath: path.join(dir, `review-${attempt}.events.jsonl`),
-      model: config.reviewModel,
-      thinking: config.reviewThinking,
-      tools: REVIEW_TOOLS,
-      // The review always gets to run; a nearly spent budget still buys one look at the diff.
-      maxCostUsd: Math.max(remainingBudget(job, config), 0.05),
-      timeoutMs: buildTimeout,
-      signal,
-      piCommand: deps.piCommand,
-      onProgress: (text) => progress(`review: ${text}`),
-    });
-    job.result.costUsd += review.costUsd;
-    saveJob(job);
-    if (review.stopped === "aborted") return setStatus(job, "queued", "drain stopped; will resume");
-    const verdict = review.ok ? parseVerdict(extractJson(review.text)) : undefined;
-    if (!verdict) {
-      // A broken reviewer is not evidence against the change; hand it to a person rather than looping.
-      job.result.findings = [`The review agent gave no usable verdict${review.error ? `: ${review.error}` : ""}. Review manually.`];
-      return finishReady(job, dir, verify.log, review.text);
-    }
-    if (verdict.pass) {
-      job.result.findings = [];
-      return finishReady(job, dir, verify.log, review.text);
-    }
-    findings = verdictFindings(verdict);
-    job.result.findings = findings;
-    saveJob(job);
-  }
-  return fail(job, `Did not pass after ${job.result.attempts} attempt(s):\n${findings.map((finding) => `- ${finding}`).join("\n")}`);
 }
 
-async function finishReady(job: Job, dir: string, verifyLog: string, reviewText: string): Promise<Job> {
+/** Record a step's result and move the job to the step its `on` map names. Returns the target. */
+export function advance(job: Job, step: Step, result: StepResult): string {
+  const target = step.on[result.outcome];
+  // Findings persist until a later step passes, so a fix step reading {{findings}} sees what failed. A non-pass
+  // outcome routed to done (e.g. a reviewer with no verdict) keeps them, so the job lands as "needs a manual look".
+  job.result.findings = result.outcome === "pass" ? [] : result.findings;
+  job.progress.step = target === "done" || target === "failed" ? job.progress.step : target;
+  job.history.push({ at: new Date().toISOString(), status: job.status, note: `${step.name}: ${result.outcome} → ${target}${result.note ? ` (${result.note})` : ""}` });
+  saveJob(job);
+  return target;
+}
+
+/** Resume a job parked at a gate. */
+export function resolveGate(job: Job, definition: FactoryDefinition, approve: boolean, note?: string): Job {
+  if (job.status !== "waiting") throw new Error(`Job ${job.id} is ${job.status}, not waiting at a gate.`);
+  const pipeline = definition.pipelines[job.progress.pipeline];
+  const step = pipeline?.steps[job.progress.step ?? ""];
+  if (!step || step.type !== "gate") throw new Error(`Job ${job.id} is not at a gate step in the current definition.`);
+  job.progress.stepRuns[step.name] = (job.progress.stepRuns[step.name] ?? 0) + 1;
+  delete job.progress.waitingMessage;
+  const target = advance(job, step, approve ? { outcome: "pass", findings: [] } : { outcome: "fail", findings: [note ? `Rejected at ${step.name}: ${note}` : `Rejected at ${step.name}.`] });
+  if (target === "done") return setStatus(job, "ready", `approved at ${step.name}`);
+  if (target === "failed") return fail(job, `Rejected at gate ${step.name}${note ? `: ${note}` : ""}.`);
+  return setStatus(job, "queued", `${approve ? "approved" : "rejected"} at ${step.name}; next ${target}`);
+}
+
+async function writeBrief(job: Job, pipeline: Pipeline): Promise<void> {
   const worktree = job.result.worktree!;
-  job.result.diffstat = await diffstat(worktree, job.result.baseCommit!);
+  job.result.diffstat = await diffstat(worktree, job.result.baseCommit!).catch(() => "");
+  const steps = job.history.filter((event) => /: (pass|fail|error) → /.test(event.note ?? "")).map((event) => `- ${event.note}`);
   const brief = [
     `# ${job.spec.title}`,
     "",
-    `- **Job:** ${job.id}`,
+    `- **Job:** ${job.id} (pipeline \`${pipeline.name}\`)`,
     `- **Branch:** \`${job.result.branch}\` (local only, not pushed)`,
     `- **Worktree:** ${worktree}`,
-    `- **Attempts:** ${job.result.attempts}, **cost:** $${job.result.costUsd.toFixed(2)}`,
+    `- **Cost:** $${job.result.costUsd.toFixed(2)}`,
     "",
     "## Goal",
     job.spec.goal,
     "",
-    "## Acceptance criteria",
-    ...job.spec.acceptance.map((line) => `- ${line}`),
-    "",
+    ...(job.spec.acceptance.length ? ["## Acceptance criteria", ...job.spec.acceptance.map((line) => `- ${line}`), ""] : []),
+    ...(job.progress.waitingMessage ? ["## Waiting for you", job.progress.waitingMessage, "", `Run \`/factory approve ${job.id}\` or \`/factory reject ${job.id} <why>\`.`, ""] : []),
     ...(job.result.findings?.length ? ["## Needs attention", ...job.result.findings.map((line) => `- ${line}`), ""] : []),
+    "## Steps",
+    ...steps,
+    "",
     "## Diffstat",
     "```",
     job.result.diffstat,
     "```",
     "",
-    "## Review",
-    reviewText.trim() || "(none)",
-    "",
-    "## Verification",
-    "```",
-    verifyLog.trim().slice(-4000),
-    "```",
+    "## Last agent output",
+    (job.result.lastOutput ?? "(none)").trim(),
     "",
   ].join("\n");
-  job.result.briefPath = path.join(dir, "brief.md");
+  job.result.briefPath = path.join(runsDir(job.id), "brief.md");
   fs.writeFileSync(job.result.briefPath, brief, { mode: 0o600 });
-  return setStatus(job, "ready", job.result.findings?.length ? "ready; needs a manual review" : "ready for review");
 }

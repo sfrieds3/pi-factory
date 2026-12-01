@@ -4,26 +4,29 @@
  * because a vague spec produces confident wrong work that costs more to review than it saves.
  */
 
-export type JobStatus = "needs-spec" | "queued" | "building" | "verifying" | "reviewing" | "ready" | "failed" | "cancelled";
+import type { SpecField } from "./definition.ts";
 
-export const ACTIVE_STATUSES: readonly JobStatus[] = ["building", "verifying", "reviewing"];
+/** running: a drain is executing its steps; waiting: parked at a gate step until /factory approve or reject. */
+export type JobStatus = "needs-spec" | "queued" | "running" | "waiting" | "ready" | "failed" | "cancelled";
+
+export const ACTIVE_STATUSES: readonly JobStatus[] = ["running"];
 export const TERMINAL_STATUSES: readonly JobStatus[] = ["ready", "failed", "cancelled"];
 
 export type JobSpec = {
   title: string;
   goal: string;
   acceptance: string[];
-  /** Shell commands run in the worktree after each build; all must exit 0. */
+  /** Job-specific check commands; command steps expand "{{spec.verify}}" to these. */
   verify: string[];
-  /** Shell commands run once after the worktree is created (e.g. installing dependencies). */
+  /** Job-specific commands run once in the fresh worktree, after the factory.yaml setup. */
   setup: string[];
   /** Repo-relative paths the change should stay inside; empty means unrestricted. */
   paths: string[];
   /** Git ref the branch starts from; resolved to a commit when the job is queued. */
   base?: string;
-  model?: string;
+  /** Pipeline from .factory/factory.yaml; defaults to its defaultPipeline. */
+  pipeline?: string;
   maxCostUsd?: number;
-  timeoutMinutes?: number;
 };
 
 export type JobSource = { type: "manual" } | { type: "tool" } | { type: "tdo"; ref: string };
@@ -37,10 +40,22 @@ export type JobResult = {
   commit?: string;
   diffstat?: string;
   costUsd: number;
-  attempts: number;
+  /** Findings from the last failing step, handed to the next step through {{findings}}. */
   findings?: string[];
+  /** Final reply of the last agent step, available as {{lastOutput}}. */
+  lastOutput?: string;
   failure?: string;
   briefPath?: string;
+};
+
+export type JobProgress = {
+  /** Pipeline name, fixed when the job is queued. */
+  pipeline: string;
+  /** Step to run next (or the gate being waited on); undefined before the worktree exists. */
+  step?: string;
+  stepRuns: Record<string, number>;
+  totalRuns: number;
+  waitingMessage?: string;
 };
 
 export type Job = {
@@ -55,6 +70,7 @@ export type Job = {
   createdAt: string;
   updatedAt: string;
   history: JobEvent[];
+  progress: JobProgress;
   result: JobResult;
 };
 
@@ -83,9 +99,8 @@ export function normalizeSpec(input: Record<string, unknown>): JobSpec {
     setup: cleanList(input.setup),
     paths: cleanList(input.paths),
     base: optional("base"),
-    model: optional("model"),
+    pipeline: optional("pipeline"),
     maxCostUsd: positive(input.maxCostUsd),
-    timeoutMinutes: positive(input.timeoutMinutes),
   };
 }
 
@@ -93,11 +108,11 @@ export function normalizeSpec(input: Record<string, unknown>): JobSpec {
  * Deterministic triage: returns what is missing. An empty list means the spec is buildable. This deliberately
  * rejects freely; a person fixes the spec with `/factory edit`.
  */
-export function triage(spec: JobSpec): string[] {
+export function triage(spec: JobSpec, require: readonly SpecField[] = ["goal", "acceptance", "verify"]): string[] {
   const problems: string[] = [];
-  if (spec.goal.length < MIN_GOAL_CHARS) problems.push(`Goal is missing or too short (${spec.goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`);
-  if (!spec.acceptance.length) problems.push("No acceptance criteria: list what must be true when the job is done.");
-  if (!spec.verify.length) problems.push("No verify commands: give at least one command that exits 0 only when the change works.");
+  if (require.includes("goal") && spec.goal.length < MIN_GOAL_CHARS) problems.push(`Goal is missing or too short (${spec.goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`);
+  if (require.includes("acceptance") && !spec.acceptance.length) problems.push("No acceptance criteria: list what must be true when the job is done.");
+  if (require.includes("verify") && !spec.verify.length) problems.push("No verify commands: give at least one command that exits 0 only when the change works.");
   for (const entry of spec.paths) {
     if (entry.startsWith("/") || entry.split("/").includes("..")) problems.push(`Path scope "${entry}" must be repo-relative and stay inside the repo.`);
   }
@@ -105,7 +120,7 @@ export function triage(spec: JobSpec): string[] {
 }
 
 const LIST_KEYS = new Set(["verify", "setup", "paths"]);
-const SCALAR_KEYS = new Set(["title", "base", "model", "maxCostUsd", "timeoutMinutes"]);
+const SCALAR_KEYS = new Set(["title", "pipeline", "base", "maxCostUsd"]);
 
 /**
  * Editor format, so a spec can be written by hand:
@@ -151,10 +166,9 @@ export function formatSpecText(spec: Partial<JobSpec> & { title?: string }): str
   for (const command of spec.verify?.length ? spec.verify : [""]) header.push(`verify: ${command}`);
   for (const command of spec.setup ?? []) header.push(`setup: ${command}`);
   for (const entry of spec.paths ?? []) header.push(`paths: ${entry}`);
+  if (spec.pipeline) header.push(`pipeline: ${spec.pipeline}`);
   if (spec.base) header.push(`base: ${spec.base}`);
-  if (spec.model) header.push(`model: ${spec.model}`);
   if (spec.maxCostUsd) header.push(`maxCostUsd: ${spec.maxCostUsd}`);
-  if (spec.timeoutMinutes) header.push(`timeoutMinutes: ${spec.timeoutMinutes}`);
   const acceptance = (spec.acceptance?.length ? spec.acceptance : [""]).map((line) => `- ${line}`);
   return [...header, "---", spec.goal ?? "", "", "## Acceptance", ...acceptance, ""].join("\n");
 }

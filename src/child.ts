@@ -18,6 +18,8 @@ export type ChildOptions = {
   thinking?: string;
   /** Tool allowlist; omitted means Pi's defaults. */
   tools?: string[];
+  /** Further CLI flags, e.g. the worker's skills and instructions (see workerArgs). */
+  extraArgs?: string[];
   /** Stop the child once this much has been spent (USD). */
   maxCostUsd?: number;
   timeoutMs?: number;
@@ -37,11 +39,12 @@ export type ChildResult = {
   error?: string;
 };
 
-export function buildChildArgs(options: Pick<ChildOptions, "sessionPath" | "model" | "thinking" | "tools" | "prompt">): string[] {
+export function buildChildArgs(options: Pick<ChildOptions, "sessionPath" | "model" | "thinking" | "tools" | "prompt" | "extraArgs">): string[] {
   const args = ["--mode", "json", "--session", options.sessionPath, "--no-approve"];
   if (options.model) args.push("--model", options.model);
   if (options.thinking) args.push("--thinking", options.thinking);
   if (options.tools?.length) args.push("--tools", options.tools.join(","));
+  args.push(...(options.extraArgs ?? []));
   args.push("--", options.prompt);
   return args;
 }

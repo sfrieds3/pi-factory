@@ -1,0 +1,11 @@
+description: Read-only reviewer that judges a diff against the acceptance criteria.
+# Use a different model from the builder for a more independent review.
+# model: provider/model
+thinking: high
+tools: [read, grep, find, ls]
+timeoutMinutes: 20
+inherit:
+  contextFiles: true
+  extensions: false
+  skills: false
+  mcp: false

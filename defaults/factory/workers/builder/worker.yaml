@@ -1,0 +1,13 @@
+description: Implements job specs in the worktree.
+# model: provider/model        # omit for Pi's default model
+thinking: medium
+# tools: [read, bash, edit, write, grep, find, ls]   # omit for Pi's defaults
+# maxCostUsd: 3                # per run of a step using this worker
+timeoutMinutes: 30
+# What the child inherits from your global Pi setup:
+inherit:
+  contextFiles: true   # AGENTS.md / CLAUDE.md from the repo and your agent dir
+  extensions: true     # your installed extensions
+  skills: false        # your global skills (this worker's skills/ always load)
+  mcp: false           # your MCP servers
+# extensions: [./extensions/demo.ts]   # extra extensions, relative to this directory

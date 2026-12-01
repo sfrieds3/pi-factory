@@ -1,0 +1,74 @@
+# Factory definition for this repo. `/factory check` validates it; `/factory trust` approves changes to it.
+version: 1
+
+# Pipeline used when a job spec does not name one.
+defaultPipeline: default
+
+# Run once in every fresh job worktree, before the job's own `setup:` commands.
+setup: []
+#  - pnpm install --frozen-lockfile
+
+# What a job spec must contain before it is queued (any of: goal, acceptance, verify).
+spec:
+  require: [goal, acceptance, verify]
+
+limits:
+  maxConcurrent: 2
+  maxSteps: 12            # step runs per job, across all steps
+  # maxCostUsdPerJob: 5   # can only lower the caps in ~/.pi/agent/settings.json
+  # maxCostUsdPerDay: 25
+  # commandTimeoutMinutes: 10
+  # branchPrefix: factory/
+
+pipelines:
+  default:
+    description: Build, check scope, verify, review; failures loop back to a fix step.
+    # Steps run in the order written. Each step ends pass, fail, or error; `on` names the next step or a
+    # terminal (done = ready for you, failed). Unset: pass → next step (done after the last), fail/error → failed.
+    steps:
+      build:
+        type: agent
+        worker: builder
+        prompt: prompts/build.md
+        requireChanges: true
+        maxRuns: 1
+        on: { fail: fix, error: fix }
+
+      scope:
+        type: scope              # fails when files outside the spec's `paths` changed
+        maxRuns: 4
+        on: { fail: fix }
+
+      verify:
+        type: command
+        run:
+          - "{{spec.verify}}"    # expands to the job's own verify commands
+        maxRuns: 4
+        on: { fail: fix }
+
+      review:
+        type: agent
+        worker: reviewer
+        prompt: prompts/review.md
+        outcome: verdict         # the reviewer's JSON verdict decides pass or fail
+        commit: false
+        maxRuns: 3
+        on: { pass: done, fail: fix, error: done }   # no verdict → hand it to a person
+
+      fix:
+        type: agent
+        worker: builder
+        prompt: prompts/fix.md
+        maxRuns: 3
+        on: { pass: scope, fail: failed, error: failed }
+
+  # A pipeline that stops for a person before review, e.g. for risky areas. Use with `pipeline: careful`.
+  careful:
+    description: Like default, but waits for your approval after verify.
+    steps:
+      build:   { type: agent, worker: builder, prompt: prompts/build.md, requireChanges: true, maxRuns: 1, on: { fail: fix, error: fix } }
+      scope:   { type: scope, maxRuns: 4, on: { fail: fix } }
+      verify:  { type: command, run: ["{{spec.verify}}"], maxRuns: 4, on: { fail: fix } }
+      approve: { type: gate, message: "Look at the diff before the reviewer runs." }
+      review:  { type: agent, worker: reviewer, prompt: prompts/review.md, outcome: verdict, commit: false, maxRuns: 3, on: { pass: done, fail: fix, error: done } }
+      fix:     { type: agent, worker: builder, prompt: prompts/fix.md, maxRuns: 3, on: { pass: scope, fail: failed, error: failed } }

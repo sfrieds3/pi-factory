@@ -9,8 +9,10 @@ import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { loadConfig } from "../src/config.ts";
-import { cancel, clean, drain, enqueue, retry, updateSpec } from "../src/factory.ts";
+import { DefinitionError, describeDefinition, loadDefinition } from "../src/definition.ts";
+import { approve, cancel, clean, drain, enqueue, initFactoryDir, retry, updateSpec } from "../src/factory.ts";
+import { effectiveLimits } from "../src/limits.ts";
+import { isTrusted, trust } from "../src/trust.ts";
 import { mainCheckout, run } from "../src/git.ts";
 import { formatSpecText, normalizeSpec, parseSpecText, type Job, type JobStatus } from "../src/spec.ts";
 import { costToday, findJob, listJobs } from "../src/store.ts";
@@ -18,12 +20,13 @@ import { costToday, findJob, listJobs } from "../src/store.ts";
 const STATUS_KEY = "factory";
 const MESSAGE_TYPE = "factory";
 
-const STATUS_ORDER: JobStatus[] = ["building", "verifying", "reviewing", "queued", "needs-spec", "ready", "failed", "cancelled"];
+const STATUS_ORDER: JobStatus[] = ["running", "waiting", "queued", "needs-spec", "ready", "failed", "cancelled"];
 
 function line(job: Job): string {
   const cost = job.result.costUsd ? ` $${job.result.costUsd.toFixed(2)}` : "";
   const branch = job.result.branch && job.status === "ready" ? ` → ${job.result.branch}` : "";
-  return `${job.status.padEnd(10)} ${job.id}  ${job.spec.title}${cost}${branch}`;
+  const where = job.status === "running" || job.status === "waiting" ? ` @${job.progress.step}` : "";
+  return `${job.status.padEnd(10)} ${job.id}  ${job.spec.title} [${job.progress.pipeline}${where}]${cost}${branch}`;
 }
 
 export function formatList(jobs: Job[]): string {
@@ -32,11 +35,13 @@ export function formatList(jobs: Job[]): string {
 }
 
 export function formatJob(job: Job): string {
-  const lines = [`${job.spec.title}`, `id: ${job.id}`, `status: ${job.status}`, `repo: ${job.repo}`];
+  const lines = [`${job.spec.title}`, `id: ${job.id}`, `status: ${job.status}`, `repo: ${job.repo}`, `pipeline: ${job.progress.pipeline}${job.progress.step ? ` (step ${job.progress.step})` : ""}`];
+  if (job.progress.waitingMessage) lines.push(`waiting: ${job.progress.waitingMessage} — /factory approve ${job.id} or /factory reject ${job.id} <why>`);
   if (job.source.type === "tdo") lines.push(`source: tdo ${job.source.ref}`);
   if (job.result.branch) lines.push(`branch: ${job.result.branch}`);
   if (job.result.worktree) lines.push(`worktree: ${job.result.worktree}`);
-  lines.push(`attempts: ${job.result.attempts}, cost: $${job.result.costUsd.toFixed(2)}`);
+  const runs = Object.entries(job.progress.stepRuns).map(([step, count]) => `${step}×${count}`).join(" ");
+  lines.push(`step runs: ${runs || "none"}, cost: $${job.result.costUsd.toFixed(2)}`);
   if (job.problems.length) lines.push("", "Spec problems:", ...job.problems.map((problem) => `- ${problem}`));
   if (job.result.findings?.length) lines.push("", "Findings:", ...job.result.findings.map((finding) => `- ${finding}`));
   if (job.result.failure) lines.push("", "Failure:", job.result.failure);
@@ -46,7 +51,7 @@ export function formatJob(job: Job): string {
   return lines.join("\n");
 }
 
-const SUBCOMMANDS = ["add", "list", "show", "edit", "drain", "stop", "retry", "cancel", "clean", "from-tdo", "help"];
+const SUBCOMMANDS = ["add", "list", "show", "edit", "drain", "stop", "approve", "reject", "retry", "cancel", "clean", "from-tdo", "init", "check", "trust", "help"];
 
 const HELP = [
   "/factory add [title]        write a job spec in the editor and queue it",
@@ -56,9 +61,14 @@ const HELP = [
   "/factory edit <id>          fix a needs-spec, failed, or queued job",
   "/factory drain [n]          build queued jobs in the background (optionally only n)",
   "/factory stop               stop the running drain; in-flight jobs go back to the queue",
-  "/factory retry <id>         give a failed job more attempts",
+  "/factory approve <id>       pass a job waiting at a gate step",
+  "/factory reject <id> [why]  fail a job's gate step (follows its on.fail)",
+  "/factory retry <id> [--from-start]  requeue a failed job at the step it failed (or from the start)",
   "/factory cancel <id>        cancel a job",
   "/factory clean <id|ready|failed>  remove worktrees (ready jobs keep their branch)",
+  "/factory init               copy the default .factory/ definition into this repo",
+  "/factory check              validate and summarize this repo's .factory/",
+  "/factory trust              approve the current .factory/ so drains may run it",
 ].join("\n");
 
 export default function factoryExtension(pi: ExtensionAPI) {
@@ -79,7 +89,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
   }
 
   function report(job: Job): void {
-    const verdict = job.status === "ready" ? (job.result.findings?.length ? "ready (needs a manual look)" : "ready") : job.status;
+    const verdict = job.status === "ready" ? (job.result.findings?.length ? "ready (needs a manual look)" : "ready") : job.status === "waiting" ? `waiting for you at ${job.progress.step}: ${job.progress.waitingMessage} (/factory approve|reject ${job.id})` : job.status;
     const text = [`Factory job ${verdict}: ${job.spec.title}`, `id: ${job.id}`, ...(job.result.branch && job.status === "ready" ? [`branch: ${job.result.branch} (local, not pushed)`] : []), ...(job.result.briefPath ? [`brief: ${job.result.briefPath}`] : []), ...(job.result.failure ? [`why: ${job.result.failure.split("\n")[0]}`] : []), `cost: $${job.result.costUsd.toFixed(2)}`].join("\n");
     // Displayed, but not a turn trigger: the person decides what to do with the result.
     pi.sendMessage({ customType: MESSAGE_TYPE, content: text, display: true, details: { jobId: job.id, status: job.status } }, { triggerTurn: false });
@@ -92,7 +102,14 @@ export default function factoryExtension(pi: ExtensionAPI) {
   async function startDrain(ctx: ExtensionContext, limit?: number): Promise<string> {
     const repo = await repoFor(ctx);
     if (draining) return `A drain is already running for ${draining.repo}. /factory stop first.`;
-    const config = loadConfig(repo);
+    const definition = loadDefinition(repo);
+    if (!isTrusted(definition)) {
+      if (!ctx.hasUI) return `${definition.root} is not approved; run /factory trust after reviewing it.`;
+      const ok = await ctx.ui.confirm("Trust this factory definition?", `${describeDefinition(definition)}\n\nIts commands and prompts run unattended in job worktrees. Approve this exact content (hash ${definition.hash})?`);
+      if (!ok) return "Not approved; nothing drained.";
+      trust(definition);
+    }
+    const limits = effectiveLimits(definition);
     const queued = listJobs({ repo, statuses: ["queued"] }).length;
     if (!queued) return "Nothing queued.";
     const controller = new AbortController();
@@ -101,7 +118,8 @@ export default function factoryExtension(pi: ExtensionAPI) {
     renderStatus(ctx);
     void drain({
       repo,
-      config,
+      definition,
+      limits,
       limit,
       signal: controller.signal,
       deps: {
@@ -120,9 +138,9 @@ export default function factoryExtension(pi: ExtensionAPI) {
     })
       .then((summary) => {
         if (ctx.hasUI) {
-          const ready = summary.finished.filter((job) => job.status === "ready").length;
-          const failed = summary.finished.filter((job) => job.status === "failed").length;
-          ctx.ui.notify([`Factory drain finished: ${ready} ready, ${failed} failed, $${costToday().toFixed(2)} spent today.`, ...summary.skipped].join("\n"), failed ? "warning" : "info");
+          const count = (status: JobStatus) => summary.finished.filter((job) => job.status === status).length;
+          const failed = count("failed");
+          ctx.ui.notify([`Factory drain finished: ${count("ready")} ready, ${count("waiting")} waiting for you, ${failed} failed, $${costToday().toFixed(2)} spent today.`, ...summary.skipped].join("\n"), failed ? "warning" : "info");
         }
       })
       .catch((error) => ctx.hasUI && ctx.ui.notify(`Factory drain crashed: ${(error as Error).message}`, "error"))
@@ -130,7 +148,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
         if (draining === state) draining = undefined;
         renderStatus(ctx);
       });
-    return `Draining ${limit ? `up to ${limit} of ` : ""}${queued} queued job(s), ${config.maxConcurrent} at a time; budget $${config.maxCostUsdPerJob}/job, $${config.maxCostUsdPerDay}/day ($${costToday().toFixed(2)} spent today). Results arrive here as jobs finish.`;
+    return `Draining ${limit ? `up to ${limit} of ` : ""}${queued} queued job(s) with ${definition.builtin ? "the built-in default pipeline" : definition.root}, ${limits.maxConcurrent} at a time; budget $${limits.maxCostUsdPerJob}/job, $${limits.maxCostUsdPerDay}/day ($${costToday().toFixed(2)} spent today). Results arrive here as jobs finish.`;
   }
 
   async function editSpec(ctx: ExtensionContext, title: string, initial: string): Promise<ReturnType<typeof parseSpecText> | undefined> {
@@ -229,8 +247,39 @@ export default function factoryExtension(pi: ExtensionAPI) {
             if (!draining) return notify("No drain is running.");
             draining.controller.abort();
             return notify("Stopping the drain; in-flight jobs go back to the queue.");
-          case "retry":
-            return notify(`Requeued ${retry(needJob()).id}. Run /factory drain.`);
+          case "retry": {
+            const fromStart = restParts.includes("--from-start");
+            const query = restParts.filter((part) => part !== "--from-start").join(" ");
+            const job = query ? findJob(query, repo) : undefined;
+            if (!job) throw new Error("Usage: /factory retry <id> [--from-start]");
+            return notify(`Requeued ${retry(job, { fromStart }).id}. Run /factory drain.`);
+          }
+          case "approve": {
+            const job = needJob();
+            return notify(`${job.id}: ${approve(job, true).status}. ${job.status === "queued" ? "Run /factory drain to continue." : ""}`.trim());
+          }
+          case "reject": {
+            const [query, ...why] = restParts;
+            const job = query ? findJob(query, repo) : undefined;
+            if (!job) throw new Error("Usage: /factory reject <id> [why]");
+            return notify(`${job.id}: ${approve(job, false, why.join(" ") || undefined).status}.`);
+          }
+          case "init": {
+            const dir = await initFactoryDir(ctx.cwd);
+            return notify(`Created ${dir}. Edit factory.yaml, prompts/, and workers/, then /factory check and /factory trust.`);
+          }
+          case "check": {
+            const definition = loadDefinition(repo);
+            const limits = effectiveLimits(definition);
+            return notify(`${describeDefinition(definition)}\n\nlimits: ${limits.maxConcurrent} concurrent, ${limits.maxSteps} step runs/job, $${limits.maxCostUsdPerJob}/job, $${limits.maxCostUsdPerDay}/day\ntrusted: ${isTrusted(definition) ? "yes" : "no — /factory trust"}`);
+          }
+          case "trust": {
+            const definition = loadDefinition(repo);
+            if (definition.builtin) return notify("This repo uses the built-in default; nothing to trust.");
+            if (!(await ctx.ui.confirm("Trust this factory definition?", `${describeDefinition(definition)}\n\nApprove hash ${definition.hash}?`))) return notify("Not approved.");
+            trust(definition);
+            return notify(`Trusted ${definition.root} (${definition.hash}).`);
+          }
           case "cancel":
             return notify(`Cancelled ${cancel(needJob()).id}.`);
           case "clean": {
@@ -244,7 +293,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
             return notify(`Unknown subcommand "${sub}".\n${HELP}`, "warning");
         }
       } catch (error) {
-        notify((error as Error).message, "error");
+        notify(error instanceof DefinitionError ? error.message : (error as Error).message, "error");
       }
     },
   });
@@ -268,6 +317,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
       setup: Type.Optional(Type.Array(Type.String(), { description: "Commands run once in a fresh worktree, e.g. installing dependencies." })),
       paths: Type.Optional(Type.Array(Type.String(), { description: "Repo-relative paths the change must stay inside." })),
       base: Type.Optional(Type.String({ description: "Git ref to branch from; defaults to origin's default branch." })),
+      pipeline: Type.Optional(Type.String({ description: "Pipeline from the repo's .factory/factory.yaml; defaults to its defaultPipeline." })),
       maxCostUsd: Type.Optional(Type.Number({ description: "Spend cap for this job in USD; defaults to the factory config." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -285,9 +335,9 @@ export default function factoryExtension(pi: ExtensionAPI) {
     try {
       const repo = await mainCheckout(ctx.cwd);
       if (!fs.existsSync(repo)) return;
-      const ready = listJobs({ repo, statuses: ["ready"] }).length;
-      const queued = listJobs({ repo, statuses: ["queued"] }).length;
-      if (ready || queued) ctx.ui.setStatus(STATUS_KEY, `🏭 ${ready} ready · ${queued} queued`);
+      const count = (status: JobStatus) => listJobs({ repo, statuses: [status] }).length;
+      const parts = [[count("ready"), "ready"], [count("waiting"), "waiting"], [count("queued"), "queued"]].filter(([n]) => n).map(([n, label]) => `${n} ${label}`);
+      if (parts.length) ctx.ui.setStatus(STATUS_KEY, `🏭 ${parts.join(" · ")}`);
     } catch {
       // not a git repo
     }

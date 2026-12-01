@@ -1,40 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { FAIL, PASS, sandbox } from "./helpers.mjs";
 
-const FAKE_PI = fileURLToPath(new URL("./fixtures/fake-pi.mjs", import.meta.url));
-const { DEFAULT_CONFIG } = await import("../src/config.ts");
-const { enqueue, drain, retry, clean } = await import("../src/factory.ts");
-const { runChild } = await import("../src/child.ts");
+const { enqueue, drain, retry, clean, approve } = await import("../src/factory.ts");
+const { DEFAULT_LIMITS } = await import("../src/limits.ts");
 const store = await import("../src/store.ts");
 const { normalizeSpec } = await import("../src/spec.ts");
-
-const PASS = '```json\n{"pass": true, "criteria": [{"criterion": "greets", "met": true}], "issues": []}\n```';
-const FAIL = '```json\n{"pass": false, "criteria": [{"criterion": "greets", "met": false, "evidence": "wrong text"}], "issues": []}\n```';
-
-function sandbox(script) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-test-")));
-  process.env.PI_FACTORY_DIR = path.join(dir, "state");
-  const repo = path.join(dir, "demo-app");
-  fs.mkdirSync(repo);
-  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
-  git("init", "-q", "-b", "main");
-  git("config", "user.email", "demo@example.com");
-  git("config", "user.name", "demo");
-  fs.writeFileSync(path.join(repo, "README.md"), "demo\n");
-  git("add", "-A");
-  git("commit", "-q", "-m", "init");
-  const scriptPath = path.join(dir, "script.json");
-  fs.writeFileSync(scriptPath, JSON.stringify(script));
-  process.env.FAKE_PI_SCRIPT = scriptPath;
-  const calls = () => fs.existsSync(`${scriptPath}.log`) ? fs.readFileSync(`${scriptPath}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
-  const deps = { runChild: (options) => runChild({ ...options, piCommand: FAKE_PI }) };
-  return { dir, repo, git, calls, deps };
-}
 
 const spec = (extra = {}) => normalizeSpec({
   title: "Add greeting",
@@ -44,93 +17,88 @@ const spec = (extra = {}) => normalizeSpec({
   ...extra,
 });
 
-const config = { ...DEFAULT_CONFIG, maxConcurrent: 1 };
+const limits = { ...DEFAULT_LIMITS, maxConcurrent: 1 };
+const go = (s, extra = {}) => drain({ repo: s.repo, limits, deps: s.deps, ...extra });
 
-test("a passing job ends ready on a local branch with a brief", async () => {
+test("default pipeline: build → scope → verify → review → ready on a local branch", async () => {
   const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" }, costs: [0.02, 0.03] }], review: [{ text: PASS }] });
   const job = await enqueue(s.repo, spec());
   assert.equal(job.status, "queued");
-  assert.ok(job.result.baseCommit);
-  const summary = await drain({ repo: s.repo, config, deps: s.deps });
-  const done = summary.finished[0];
+  assert.equal(job.progress.pipeline, "default");
+  const [done] = (await go(s)).finished;
   assert.equal(done.status, "ready", done.result.failure);
-  assert.equal(done.result.attempts, 1);
   assert.ok(Math.abs(done.result.costUsd - 0.06) < 1e-9);
+  assert.deepEqual(done.progress.stepRuns, { build: 1, scope: 1, verify: 1, review: 1 });
   assert.match(done.result.branch, /^factory\/add-greeting-/);
   assert.ok(done.result.worktree.startsWith(path.join(s.repo, ".worktrees", "factory-")));
   assert.equal(s.git("show", `${done.result.branch}:greet.txt`), "hello");
   assert.equal(s.git("rev-parse", "--abbrev-ref", "HEAD"), "main", "the main checkout is untouched");
   assert.match(fs.readFileSync(done.result.briefPath, "utf8"), /not pushed/);
-  // The reviewer is read-only and every child runs with pushes disabled.
   const [build, review] = s.calls();
   assert.equal(build.cwd, done.result.worktree);
   assert.match(build.push, /pushInsteadOf/);
+  assert.match(build.prompt, /# Job: Add greeting/);
+  assert.match(build.prompt, /- greet\.txt says hello/);
+  assert.doesNotMatch(build.prompt, /\{\{/);
+  // Built-in workers: builder drops global skills/MCP and gets its AGENTS.md and skills dir.
+  assert.ok(build.args.includes("--no-skills") && build.args.includes("--no-mcp"));
+  assert.match(build.args[build.args.indexOf("--append-system-prompt") + 1], /workers\/builder\/AGENTS\.md$/);
+  assert.match(build.args[build.args.indexOf("--skill") + 1], /workers\/builder\/skills$/);
   assert.equal(review.args[review.args.indexOf("--tools") + 1], "read,grep,find,ls");
+  assert.ok(review.args.includes("--no-extensions"));
+  assert.match(review.prompt, /```diff\n[\s\S]*\+hello/);
+  assert.match(review.prompt, /## Verdict format/);
 });
 
-test("a failing review retries with the findings, then fails after maxAttempts", async () => {
-  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }, { write: { "greet.txt": "hello again\n" } }], review: [{ text: FAIL }] });
+test("a failing review routes to fix with findings, and fix loops back through scope and verify", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: FAIL }, { text: PASS }], fix: [{ write: { "greet.txt": "hello there\n" } }] });
   await enqueue(s.repo, spec());
-  const [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
-  assert.equal(done.status, "failed");
-  assert.equal(done.result.attempts, 2);
-  const second = s.calls().filter((call) => call.role === "build")[1];
-  const prompt = second.args[second.args.indexOf("--") + 1];
-  assert.match(prompt, /Attempt 2/);
-  assert.match(prompt, /Acceptance criterion not met: greets \(wrong text\)/);
-  assert.match(done.result.failure, /Did not pass after 2/);
+  const [done] = (await go(s)).finished;
+  assert.equal(done.status, "ready", done.result.failure);
+  assert.deepEqual(done.progress.stepRuns, { build: 1, scope: 2, verify: 2, review: 2, fix: 1 });
+  const fix = s.calls().find((call) => call.role === "fix");
+  assert.match(fix.prompt, /Acceptance criterion not met: greets \(wrong text\)/);
 });
 
-test("verify failure and out-of-scope edits become findings for the next attempt", async () => {
-  const s = sandbox({ build: [{ write: { "README.md": "changed\n" } }, { write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
+test("verify failures feed the fix step, and maxRuns ends a loop that never converges", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "nope\n" } }], fix: [{ write: { "greet.txt": "still nope\n" } }] });
+  await enqueue(s.repo, spec());
+  const [done] = (await go(s)).finished;
+  assert.equal(done.status, "failed");
+  assert.match(done.result.failure, /maxRuns/);
+  assert.match(s.calls().find((call) => call.role === "fix").prompt, /Step verify failed: `grep -q hello greet.txt` exit 1/);
+});
+
+test("out-of-scope edits fail the scope step", async () => {
+  const s = sandbox({ build: [{ write: { "README.md": "changed\n", "greet.txt": "hello\n" } }], fix: [{}] });
   await enqueue(s.repo, spec({ paths: ["greet.txt"] }));
-  const [done] = (await drain({ repo: s.repo, config: { ...config, maxAttempts: 3 }, deps: s.deps })).finished;
-  assert.equal(done.status, "failed", "README.md stays changed on the branch, so scope keeps failing");
+  const [done] = (await go(s)).finished;
+  assert.equal(done.status, "failed");
   assert.match(done.result.failure, /outside the allowed scope/);
 });
 
-test("verify failure is fed back and a later attempt can pass", async () => {
-  const s = sandbox({ build: [{ write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
-  await enqueue(s.repo, spec());
-  const [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
-  assert.equal(done.status, "ready", done.result.failure);
-  assert.equal(done.result.attempts, 2);
-  const second = s.calls().filter((call) => call.role === "build")[1];
-  assert.match(second.args[second.args.indexOf("--") + 1], /Verification failed: `grep -q hello greet.txt` exit 1/);
-});
-
-test("the job budget stops the build child", async () => {
-  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" }, costs: [0.4, 0.4, 0.4], slow: 300 }], review: [{ text: PASS }] });
+test("the job budget stops a child", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" }, costs: [0.4, 0.4, 0.4], slow: 300 }], fix: [{}] });
   await enqueue(s.repo, spec({ maxCostUsd: 0.5 }));
-  const [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
+  const [done] = (await go(s)).finished;
   assert.equal(done.status, "failed");
-  assert.match(done.result.failure, /budget/);
-  assert.ok(done.result.costUsd >= 0.5 && done.result.costUsd < 1.2);
+  assert.match(done.result.failure, /budget|cost cap/);
+  assert.ok(done.result.costUsd >= 0.5 && done.result.costUsd < 1.3);
 });
 
-test("a reviewer with no verdict hands the job to a person instead of looping", async () => {
+test("a reviewer with no verdict hands the job to a person (on.error: done)", async () => {
   const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: "looks fine" }] });
   await enqueue(s.repo, spec());
-  const [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
+  const [done] = (await go(s)).finished;
   assert.equal(done.status, "ready");
   assert.match(done.result.findings[0], /no usable verdict/);
 });
 
-test("drain finds jobs when given a symlinked path to the repo", async () => {
-  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
-  const link = path.join(s.dir, "demo-link");
-  fs.symlinkSync(s.repo, link);
-  await enqueue(link, spec());
-  const summary = await drain({ repo: link, config, deps: s.deps });
-  assert.equal(summary.finished[0]?.status, "ready");
-});
-
 test("vague specs are parked as needs-spec and never drained", async () => {
-  const s = sandbox({ build: [{}], review: [{ text: PASS }] });
+  const s = sandbox({});
   const job = await enqueue(s.repo, normalizeSpec({ title: "make it better" }));
   assert.equal(job.status, "needs-spec");
-  const summary = await drain({ repo: s.repo, config, deps: s.deps });
-  assert.equal(summary.finished.length, 0);
+  assert.equal((await go(s)).finished.length, 0);
   assert.equal(s.calls().length, 0);
 });
 
@@ -140,23 +108,31 @@ test("the daily budget stops a drain before it starts jobs", async () => {
   spent.result.costUsd = 1;
   store.setStatus(spent, "failed");
   await enqueue(s.repo, spec());
-  const summary = await drain({ repo: s.repo, config: { ...config, maxCostUsdPerDay: 0.5 }, deps: s.deps });
+  const summary = await go(s, { limits: { ...limits, maxCostUsdPerDay: 0.5 } });
   assert.equal(summary.finished.length, 0);
   assert.equal(s.calls().length, 0);
   assert.match(summary.skipped[0], /Daily budget/);
 });
 
-test("orphaned jobs from a dead process are requeued", async () => {
+test("orphaned jobs from a dead process are requeued and resume", async () => {
   const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
   const job = await enqueue(s.repo, spec());
-  store.setStatus(job, "building");
-  const [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
+  store.setStatus(job, "running");
+  const [done] = (await go(s)).finished;
   assert.equal(done.status, "ready");
   assert.ok(done.history.some((event) => /recovered/.test(event.note ?? "")));
 });
 
-test("claims are exclusive while the holder lives", async () => {
-  sandbox({ build: [{}], review: [{}] });
+test("drain finds jobs when given a symlinked path to the repo", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
+  const link = path.join(s.dir, "demo-link");
+  fs.symlinkSync(s.repo, link);
+  await enqueue(link, spec());
+  assert.equal((await go(s, { repo: link })).finished[0]?.status, "ready");
+});
+
+test("claims are exclusive while the holder lives", () => {
+  sandbox();
   assert.equal(store.claimJob("demo-job"), true);
   assert.equal(store.claimJob("demo-job"), false);
   store.releaseJob("demo-job");
@@ -164,16 +140,50 @@ test("claims are exclusive while the holder lives", async () => {
   assert.equal(store.claimJob("demo-job"), true, "a dead holder's lock is stale");
 });
 
-test("retry and clean", async () => {
-  const s = sandbox({ build: [{ write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
+test("retry resumes at the failed step on the same worktree; clean keeps a ready branch", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "nope\n" } }], fix: [{ write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
   await enqueue(s.repo, spec());
-  let [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
+  let [done] = (await go(s)).finished;
   assert.equal(done.status, "failed");
+  const failedAt = done.progress.step;
   retry(done);
-  [done] = (await drain({ repo: s.repo, config, deps: s.deps })).finished;
-  assert.equal(done.status, "ready", "the retry keeps the worktree and builds on it");
+  assert.equal(done.progress.step, failedAt);
+  [done] = (await go(s)).finished;
+  assert.equal(done.status, "ready", done.result.failure);
+  assert.equal(s.calls().filter((call) => call.role === "build").length, 1, "retry does not rebuild from scratch");
   const { worktree, branch } = done.result;
   await clean(done, { keepBranch: true });
   assert.equal(fs.existsSync(worktree), false);
   assert.equal(s.git("branch", "--list", branch).replace(/^[*+ ]+/, ""), branch);
+});
+
+test("the careful pipeline parks at its gate until approved, then finishes", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
+  await enqueue(s.repo, spec({ pipeline: "careful" }));
+  let [job] = (await go(s)).finished;
+  assert.equal(job.status, "waiting");
+  assert.equal(job.progress.step, "approve");
+  assert.match(fs.readFileSync(job.result.briefPath, "utf8"), /Waiting for you/);
+  assert.equal(s.calls().filter((call) => call.role === "review").length, 0);
+  job = approve(job, true);
+  assert.equal(job.status, "queued");
+  [job] = (await go(s)).finished;
+  assert.equal(job.status, "ready", job.result.failure);
+  assert.equal(s.calls().filter((call) => call.role === "review").length, 1);
+});
+
+test("rejecting a gate follows its on.fail", async () => {
+  const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }] });
+  await enqueue(s.repo, spec({ pipeline: "careful" }));
+  const [job] = (await go(s)).finished;
+  const rejected = approve(job, false, "wrong approach");
+  assert.equal(rejected.status, "failed");
+  assert.match(rejected.result.failure, /wrong approach/);
+});
+
+test("an unknown pipeline in the spec is a spec problem", async () => {
+  const s = sandbox({});
+  const job = await enqueue(s.repo, spec({ pipeline: "nope" }));
+  assert.equal(job.status, "needs-spec");
+  assert.match(job.problems.join("\n"), /Pipeline "nope" is not defined/);
 });

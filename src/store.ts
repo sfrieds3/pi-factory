@@ -44,7 +44,7 @@ export function newJobId(title: string, now = new Date()): string {
   return `${stamp}-${slugify(title, 28)}-${randomBytes(2).toString("hex")}`;
 }
 
-export function createJob(input: { repo: string; spec: JobSpec; source: JobSource; status: JobStatus; problems: string[] }, now = new Date()): Job {
+export function createJob(input: { repo: string; spec: JobSpec; source: JobSource; status: JobStatus; problems: string[]; pipeline: string }, now = new Date()): Job {
   const at = now.toISOString();
   const job: Job = {
     version: 1,
@@ -57,7 +57,8 @@ export function createJob(input: { repo: string; spec: JobSpec; source: JobSourc
     createdAt: at,
     updatedAt: at,
     history: [{ at, status: input.status }],
-    result: { costUsd: 0, attempts: 0 },
+    progress: { pipeline: input.pipeline, stepRuns: {}, totalRuns: 0 },
+    result: { costUsd: 0 },
   };
   saveJob(job);
   return job;
