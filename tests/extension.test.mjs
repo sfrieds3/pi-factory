@@ -5,44 +5,89 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { listJobs } from "../src/store.ts";
 
 const requireFromPi = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const { createJiti } = requireFromPi("jiti");
 const extension = await createJiti(import.meta.url).import("../extensions/factory.ts");
+delete process.env.PI_FACTORY_CHILD;
 
-function harness({ editorText } = {}) {
+function harness({ edits = [], choices = [], complete, backlog } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-ext-")));
   process.env.PI_FACTORY_DIR = path.join(dir, "state");
   process.env.PI_AGENT_DIR = path.join(dir, "agent");
   const repo = path.join(dir, "demo-app");
   fs.mkdirSync(repo);
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
-  execFileSync("git", ["-c", "user.email=demo@example.com", "-c", "user.name=demo", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: repo });
+  const git = (...args) => execFileSync("git", ["-c", "user.email=demo@example.com", "-c", "user.name=demo", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  const write = (file, data) => {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), data);
+  };
+  const commit = () => { git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "demo"); return git("rev-parse", "HEAD"); };
+  const requireTitlePattern = () => {
+    const config = path.join(repo, ".factory/factory.yaml");
+    write(".factory/factory.yaml", fs.readFileSync(config, "utf8").replace("spec:\n", "spec:\n  titlePattern: '^feat: '\n"));
+  };
+  git("init", "-q", "-b", "main");
+  const manifest = (name) => write("package.json", JSON.stringify({ packageManager: "pnpm@12.0.0", scripts: { "test:noop": "echo done", "test:alias": "pnpm test:noop", [name]: "node --test tests/greet.test.mjs" } }));
+  manifest("test:greeting");
+  write("tests/greet.test.mjs", "// demo tests\n");
+  commit();
   const tools = [];
   const commands = new Map();
   const notifications = [];
   const handlers = new Map();
+  const reviews = [];
+  const jobs = () => listJobs({ repo });
   const pi = {
     on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
     registerTool(definition) { tools.push(definition); },
     registerCommand(name, definition) { commands.set(name, definition); },
-    sendMessage() {},
+    sendMessage(_message, options) { assert.equal(options.triggerTurn, false); },
+    async exec(command, args, options) {
+      assert.equal(command, "tdo");
+      assert.equal(options.cwd, repo);
+      assert.ok(backlog, "no real backlog access");
+      return { code: 0, stderr: "", stdout: JSON.stringify(backlog(args)) };
+    },
   };
   const ctx = {
     cwd: repo,
     hasUI: true,
+    ...(complete ? { model: {}, modelRegistry: { streamSimple(_model, context, options) { return { async result() {
+      assert.equal(context.tools, undefined);
+      assert.equal(options.cacheRetention, "none");
+      assert.match(context.systemPrompt, /observable acceptance/);
+      const output = await complete(JSON.parse(context.messages[0].content));
+      return { stopReason: "stop", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }] };
+    } }; } } } : {}),
     ui: {
       notify(message, level) { notifications.push({ message, level }); },
       setStatus() {},
-      async editor() { return editorText; },
+      async editor(_title, prefill) {
+        const edit = edits.shift();
+        return typeof edit === "function" ? edit(prefill) : edit;
+      },
       async confirm() { return true; },
-      async select() { return undefined; },
+      async select(text, options) {
+        reviews.push({ text, options });
+        const choice = choices.shift();
+        return typeof choice === "function" ? choice({ text, options, jobs }) : choice;
+      },
     },
   };
   extension.default(pi);
   const emit = async (name, event) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); return event; };
-  return { repo, tools, commands, notifications, ctx, emit };
+  return { repo, tools, commands, notifications, ctx, emit, reviews, jobs, git, commit, write, manifest, requireTitlePattern, run: (args) => commands.get("factory").handler(args, ctx) };
 }
+
+const APPROVE = "Approve and queue";
+const EDIT = "Edit and review again";
+const SAVE = "Save as needs-spec";
+const DECLINE = "Decline completion (save original as needs-spec)";
+const GOAL = "Create greet.txt with a friendly greeting for the demo app.";
+const READY = `title: Add greeting\nverify: grep -q hello greet.txt\n---\n${GOAL}\n\n## Acceptance\n- greet.txt contains hello\n`;
+const completion = (overrides = {}) => ({ title: "feat: Add greeting", goal: GOAL, acceptance: ["greet.txt contains hello"], verify: ["pnpm test:greeting"], assumptions: ["Use hello as the greeting text."], missing: [], ...overrides });
 
 test("registers /factory and the factory_enqueue tool", () => {
   const h = harness();
@@ -61,13 +106,150 @@ test("does nothing inside a factory child", () => {
   }
 });
 
-test("/factory add queues an editor spec and /factory list shows it", async () => {
-  const h = harness({ editorText: "title: Add greeting\nverify: true\n---\nCreate greet.txt with a friendly greeting for the demo app.\n\n## Acceptance\n- greet.txt exists\n" });
+test("/factory add reviews a complete editor spec before queueing; it does not execute", async () => {
+  const h = harness({ edits: [READY.replace("---", "setup: touch setup-ran\n---").replace("grep -q hello greet.txt", "test -e setup-ran && touch verify-ran")], choices: [({ text, jobs }) => {
+    assert.deepEqual(jobs(), []);
+    assert.match(text, /verify: test -e setup-ran && touch verify-ran\nsetup: touch setup-ran[\s\S]*greet.txt contains hello/);
+    return APPROVE;
+  }], complete: () => assert.fail("a complete spec does not use the model") });
   const command = h.commands.get("factory");
   await command.handler("add", h.ctx);
   assert.match(h.notifications.at(-1).message, /^Queued /);
   await command.handler("list", h.ctx);
   assert.match(h.notifications.at(-1).message, /queued\s+\S+\s+Add greeting/);
+  assert.equal(h.jobs()[0].result.baseCommit, h.git("rev-parse", "HEAD"));
+  for (const file of ["setup-ran", "verify-ran", ".worktrees"]) assert.ok(!fs.existsSync(path.join(h.repo, file)));
+});
+
+test("tdo import completes against the selected base, preserves provenance and allows edits", async () => {
+  const h = harness({
+    edits: [(text) => text.replace("---", "base: demo-base\npipeline: careful\npaths: greet.txt\nsetup: touch demo-setup\nmaxCostUsd: 2\n---"), (text) => text.replace("greet.txt contains hello", "greet.txt contains hello on its first line")],
+    choices: ["#42 Add greeting", EDIT, APPROVE],
+    backlog: (args) => {
+      if (args[0] === "ls") return [{ id: 42, title: "Add greeting", status: "open" }];
+      assert.deepEqual(args, ["show", "42", "--json"]);
+      return { id: 42, title: "Add greeting", body: GOAL, fileRef: "tests/greet.test.mjs:1", notes: [{ text: "Keep existing greetings unchanged." }] };
+    },
+    complete: (input) => {
+      assert.equal(input.titlePattern, "^feat: ");
+      assert.deepEqual(input.required, ["goal", "acceptance", "verify"]);
+      assert.deepEqual(input.repair, ["title", "acceptance", "verify"]);
+      assert.deepEqual(input.allowedChecks, ["pnpm test:greeting"]);
+      assert.match(input.evidence["tests/greet.test.mjs"], /base test context/);
+      assert.match(input.source.imported, /Keep existing greetings unchanged/);
+      assert.equal(input.draft.maxCostUsd, 2);
+      return completion();
+    },
+  });
+  h.write("tests/greet.test.mjs", "// base test context\n");
+  const base = h.commit();
+  h.git("branch", "demo-base", base);
+  h.manifest("test:main-only");
+  h.write("tests/greet.test.mjs", "// main test context\n");
+  h.commit();
+  h.manifest("test:untracked-change");
+  await h.run("init");
+  h.requireTitlePattern();
+  await h.run("from-tdo");
+  const [job] = h.jobs();
+  assert.ok(job, JSON.stringify(h.notifications));
+  assert.equal(job.status, "queued");
+  assert.deepEqual(job.source, { type: "tdo", ref: "42", fileRef: "tests/greet.test.mjs:1" });
+  assert.match(job.review.original.goal, /Keep existing greetings unchanged/);
+  assert.equal(job.review.original.title, "Add greeting");
+  assert.equal(job.result.baseCommit, base);
+  assert.deepEqual(job.spec, { ...job.review.original, title: "feat: Add greeting", acceptance: ["greet.txt contains hello on its first line"], verify: ["pnpm test:greeting"] });
+  assert.match(h.reviews.at(-1).text, /Assumptions:\n- Use hello as the greeting text/);
+  assert.match(h.reviews.at(-1).text, /setup: touch demo-setup/);
+});
+
+test("declining completion saves the original; /factory edit can recover it", async () => {
+  const h = harness({ edits: ["title: Add greeting", READY], choices: [DECLINE], complete: () => completion() });
+  await h.run("add");
+  const [job] = h.jobs();
+  assert.equal(job.status, "needs-spec");
+  assert.deepEqual(job.spec, job.review.original);
+  assert.deepEqual(job.spec.verify, []);
+  assert.match(job.problems.join("\n"), /declined/);
+  await h.run(`edit ${job.id}`);
+  assert.equal(h.jobs()[0].status, "queued");
+});
+
+for (const [name, edits, choices] of [
+  ["editor cancellation", [], []], ["review cancellation", [READY], []], ["discard", [READY], ["Discard"]], ["edit cancellation", [READY], [EDIT]],
+]) test(`${name} does not save or queue a job`, async () => {
+  const h = harness({ edits, choices });
+  await h.run("add");
+  assert.deepEqual(h.jobs(), []);
+  assert.equal(h.notifications.at(-1).message, "Cancelled.");
+});
+
+for (const [name, complete, blocker] of [
+  ["no active model", undefined, /unavailable/],
+  ["malformed output", () => "not json", /invalid output/],
+  ["unauthorized field", () => ({ ...completion(), base: "elsewhere" }), /invalid output/],
+  ["invented check", () => completion({ verify: ["pnpm test:invented"] }), /not found on this base/],
+  ["no-op check", () => completion({ verify: ["true"] }), /not found on this base/],
+  ["missing information", () => completion({ missing: ["Which file should change?"] }), /Which file should change/],
+]) test(`${name} permits saving but not approval`, async () => {
+  const h = harness({ edits: ["title: Add greeting"], choices: [SAVE], complete });
+  await h.run("add");
+  assert.ok(!h.reviews[0].options.includes(APPROVE));
+  assert.match(h.reviews[0].text, blocker);
+  assert.equal(h.jobs()[0].status, "needs-spec");
+  assert.equal(h.jobs()[0].result.baseCommit, undefined);
+});
+
+test("a failed completion can be repaired manually; final edits are validated", async () => {
+  const invalid = READY.replace("---", "paths: ../outside\npipeline: constructor\nbase: missing\n---");
+  const h = harness({ edits: ["title: Add greeting", invalid, READY], choices: [EDIT, EDIT, APPROVE], complete: () => { throw new Error("offline"); } });
+  await h.run("add");
+  assert.ok(!h.reviews[1].options.includes(APPROVE));
+  assert.match(h.reviews[1].text, /repo-relative[\s\S]*Pipeline "constructor" is not defined[\s\S]*Base ref "missing"/);
+  assert.equal(h.jobs()[0].status, "queued");
+});
+
+test("no tracked context allows manual review but skips the model", async () => {
+  const h = harness({ edits: ["title: Add greeting", READY], choices: [EDIT, APPROVE], complete: () => assert.fail("missing context must skip the model") });
+  h.git("rm", "package.json");
+  h.commit();
+  await h.run("add");
+  assert.match(h.reviews[0].text, /No bounded project context/);
+  assert.ok(!h.reviews[0].options.includes(APPROVE));
+  assert.equal(h.jobs()[0].status, "queued");
+});
+
+test("changing base in the editor replaces a generated check with one from the new base", async () => {
+  const h = harness({
+    edits: ["title: Add greeting", (text) => text.replace("---", "base: demo-base\n---")],
+    choices: [EDIT, APPROVE],
+    complete: ({ allowedChecks }) => completion({ verify: allowedChecks }),
+  });
+  h.git("branch", "demo-base");
+  h.manifest("test:main-only");
+  h.write(".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - run: pnpm test:main-only\n      - run: pnpm test:invented\n");
+  h.commit();
+  await h.run("add");
+  assert.match(h.reviews[0].text, /verify: pnpm test:main-only/);
+  assert.doesNotMatch(h.reviews[0].text, /test:invented/);
+  assert.doesNotMatch(h.reviews[1].text, /test:main-only/);
+  assert.deepEqual(h.jobs()[0].spec.verify, ["pnpm test:greeting"]);
+});
+
+test("a changed base or changed title rule requires new approval", async () => {
+  const h = harness({ edits: [READY, READY.replace("Add greeting", "feat: Add greeting")], choices: [() => {
+    h.commit();
+    return APPROVE;
+  }, () => {
+    h.requireTitlePattern();
+    return APPROVE;
+  }, EDIT, APPROVE] });
+  await h.run("init");
+  await h.run("add");
+  assert.equal(h.reviews.length, 4);
+  assert.notEqual(h.reviews[0].text, h.reviews[1].text);
+  assert.ok(!h.reviews[2].options.includes(APPROVE));
+  assert.equal(h.jobs()[0].spec.title, "feat: Add greeting");
 });
 
 test("the tool parks a vague spec as needs-spec", async () => {

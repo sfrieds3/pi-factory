@@ -133,8 +133,8 @@ pi install ~/code/pi-factory
 
 | Command | What it does |
 |---|---|
-| `/factory add [title]` | Write a spec in the editor and queue it |
-| `/factory from-tdo [ref]` | Draft a spec from a [tdo](https://github.com/sfrieds3/tdo) item, edit, and queue it |
+| `/factory add [title]` | Draft and review a job spec before queueing |
+| `/factory from-tdo [ref]` | Draft and review a spec from a [tdo](https://github.com/sfrieds3/tdo) item |
 | `/factory list` / `show <id>` | Jobs for this repo / details, step runs, findings, brief |
 | `/factory edit <id>` | Fix a `needs-spec`, `failed`, or `queued` job |
 | `/factory drain [n]` / `stop` | Run queued jobs in the background / stop; in-flight jobs requeue at their step |
@@ -145,6 +145,10 @@ pi install ~/code/pi-factory
 | `/factory init` / `check` / `trust` | Create, validate and summarize, approve the repo's `.factory/` |
 
 Agents can queue jobs with the `factory_enqueue` tool when you ask them to. In a repo with its own `.factory/`, the extension also adds a short system-prompt section naming its pipelines, so the agent offers to queue well-scoped work there instead of implementing it inline (it never starts a drain on its own).
+
+`add` and `from-tdo` open an editor, then show the full proposed spec, including commands, assumptions, and anything still unresolved. For incomplete specs, the current Pi model can suggest changes using the repo's spec rules and a bounded selection of tracked files from the resolved base. It has no tools and cannot run any of the commands. You can approve a complete spec, edit and review again, save a non-buildable `needs-spec` draft, or discard it. Declining a completion saves the original as `needs-spec`; cancelling writes nothing. Use `/factory edit` to recover saved drafts.
+
+**Spec approval queues a job; it does not authorize execution.** Only a subsequent explicit `/factory drain` authorizes creating worktrees and running setup, build, or verification. Jobs queued or requeued after a drain was authorized wait for another drain, even if the current drain is still running.
 
 ### Job spec format
 

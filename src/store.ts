@@ -44,7 +44,7 @@ export function newJobId(title: string, now = new Date()): string {
   return `${stamp}-${slugify(title, 28)}-${randomBytes(2).toString("hex")}`;
 }
 
-export function createJob(input: { repo: string; spec: JobSpec; source: JobSource; status: JobStatus; problems: string[]; pipeline: string }, now = new Date()): Job {
+export function createJob(input: { repo: string; spec: JobSpec; source: JobSource; status: JobStatus; problems: string[]; pipeline: string; baseCommit?: string; review?: Job["review"] }, now = new Date()): Job {
   const at = now.toISOString();
   const job: Job = {
     version: 1,
@@ -52,13 +52,14 @@ export function createJob(input: { repo: string; spec: JobSpec; source: JobSourc
     repo: input.repo,
     spec: input.spec,
     source: input.source,
+    review: input.review,
     status: input.status,
     problems: input.problems,
     createdAt: at,
     updatedAt: at,
     history: [{ at, status: input.status }],
     progress: { pipeline: input.pipeline, stepRuns: {}, totalRuns: 0 },
-    result: { costUsd: 0 },
+    result: { costUsd: 0, baseCommit: input.baseCommit },
   };
   saveJob(job);
   return job;
@@ -152,11 +153,15 @@ export function releaseJob(id: string): void {
 /** Jobs left mid-pipeline by a process that died go back to the queue so the next drain retries them. */
 export function recoverOrphans(repo?: string): Job[] {
   const recovered: Job[] = [];
-  for (const job of listJobs({ repo, statuses: ACTIVE_STATUSES })) {
-    if (!claimJob(job.id)) continue;
-    setStatus(job, "queued", "recovered after the previous run stopped mid-pipeline");
-    releaseJob(job.id);
-    recovered.push(job);
+  for (const { id } of listJobs({ repo, statuses: ACTIVE_STATUSES })) {
+    if (!claimJob(id)) continue;
+    try {
+      const job = loadJob(id);
+      if (!job || !ACTIVE_STATUSES.includes(job.status)) continue;
+      recovered.push(setStatus(job, "queued", "recovered after the previous run stopped mid-pipeline"));
+    } finally {
+      releaseJob(id);
+    }
   }
   return recovered;
 }

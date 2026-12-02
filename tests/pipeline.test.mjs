@@ -4,7 +4,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { FAIL, PASS, sandbox } from "./helpers.mjs";
 
-const { enqueue, drain, retry, clean, approve } = await import("../src/factory.ts");
+const { enqueue, authorizeDrain, drain, retry, clean, approve, cancel } = await import("../src/factory.ts");
 const { DEFAULT_LIMITS } = await import("../src/limits.ts");
 const store = await import("../src/store.ts");
 const { normalizeSpec } = await import("../src/spec.ts");
@@ -100,6 +100,37 @@ test("vague specs are parked as needs-spec and never drained", async () => {
   assert.equal(job.status, "needs-spec");
   assert.equal((await go(s)).finished.length, 0);
   assert.equal(s.calls().length, 0);
+});
+
+test("a drain never runs jobs queued or requeued after its authorization", async () => {
+  const s = sandbox({ build: Array.from({ length: 3 }, () => ({ write: { "greet.txt": "hello\n" } })), review: Array.from({ length: 3 }, () => ({ text: PASS })) });
+  const first = await enqueue(s.repo, spec());
+  const markers = (title) => spec({ title, setup: ["touch setup-ran"], verify: ["test -e setup-ran && grep -q hello greet.txt && touch verify-ran"] });
+  const requeued = await enqueue(s.repo, markers("Requeued job"));
+  const authorized = authorizeDrain(s.repo);
+  const { promise: paused, resolve: pause } = Promise.withResolvers();
+  const { promise: resume, resolve } = Promise.withResolvers();
+  const running = go(s, { authorized, deps: { async runChild(options) { pause(); await resume; return s.deps.runChild(options); } } });
+  await paused;
+  let late;
+  try {
+    late = await enqueue(s.repo, markers("Late job"));
+    retry(cancel(requeued));
+  } finally {
+    resolve();
+  }
+  assert.deepEqual((await running).finished.map((job) => job.id), [first.id]);
+  for (const job of [requeued, late]) {
+    assert.equal(store.loadJob(job.id).status, "queued");
+    assert.equal(store.loadJob(job.id).result.worktree, undefined);
+    assert.equal(fs.existsSync(store.runsDir(job.id)), false);
+  }
+  const second = await go(s);
+  assert.deepEqual(second.finished.map((job) => job.id).sort(), [requeued.id, late.id].sort());
+  for (const job of second.finished) {
+    assert.equal(job.status, "ready", job.result.failure);
+    for (const marker of ["setup-ran", "verify-ran"]) assert.ok(fs.existsSync(path.join(job.result.worktree, marker)));
+  }
 });
 
 test("the daily budget stops a drain before it starts jobs", async () => {

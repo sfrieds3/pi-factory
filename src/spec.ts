@@ -29,7 +29,9 @@ export type JobSpec = {
   maxCostUsd?: number;
 };
 
-export type JobSource = { type: "manual" } | { type: "tool" } | { type: "tdo"; ref: string };
+export type JobSource = { type: "manual" } | { type: "tool" } | { type: "tdo"; ref: string; fileRef?: string };
+
+export type SpecReview = { original: JobSpec; imported?: string; assumptions: string[] };
 
 export type JobEvent = { at: string; status: JobStatus; note?: string };
 
@@ -67,6 +69,7 @@ export type Job = {
   repo: string;
   spec: JobSpec;
   source: JobSource;
+  review?: SpecReview;
   status: JobStatus;
   problems: string[];
   createdAt: string;
@@ -77,6 +80,28 @@ export type Job = {
 };
 
 const MIN_GOAL_CHARS = 20;
+
+function vague(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^(?:tbd|todo|n\/?a|placeholder|none|works?(?: correctly| as expected)?|done)$/i.test(normalized)) return true;
+  return /^(?:(?:just )?(?:make|ensure) )?(?:(?:the |all )?(?:app|code|feature|change|tests?|build)|it|this|everything) (?:should )?(?:works?(?: correctly| as expected)?|better|passes?)$|^(?:fix|improve) (?:it|everything|(?:the )?(?:app|code|issue|bug|problem))$/i.test(normalized);
+}
+
+export const isVagueCriterion = (criterion: string): boolean => criterion.trim().length < 3 || vague(criterion);
+
+/** Reject clear placeholders and shell constructs that explicitly mask failures, not arbitrary shell syntax. */
+export function isNoopCheck(command: string): boolean {
+  const noop = /^(?:(?:command|builtin)\s+)?(?:true|:)(?:\s|$)|^exit(?:\s+0)?\s*$|^(?:echo|printf)(?:\s+[^|;&]*)?$|^(?:(?:ba)?sh -c ['"]?(?:true|:|exit 0)['"]?|node -e ['"]process\.exit\(0\);?['"])$/;
+  const text = command.trim();
+  return noop.test(text)
+    || /^(?:node|npm|pnpm|yarn|bun|python3?|cargo)\s+--(?:version|help)$/.test(text)
+    || /^(?:true|:)\s*\|\|/.test(text)
+    || /\|\|\s*(?:true|:|exit\s+0)(?:\s|$|[;&|])/.test(command)
+    || /\|\|\s*(?:echo|printf)(?:\s+[^|;&]*)?$/.test(text)
+    || /[;\n]\s*(?:true|:|exit\s+0)\s*(?:[#;].*)?$/.test(command)
+    || command.split(/&&|;|\n/).every((part) => noop.test(part.trim()) || !part.trim() || part.trim().startsWith("#"))
+    || /^(?:tbd|todo|n\/?a|placeholder|false)[.!?]*$/i.test(text);
+}
 
 function cleanList(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
@@ -110,11 +135,20 @@ export function normalizeSpec(input: Record<string, unknown>): JobSpec {
  * Deterministic triage: returns what is missing. An empty list means the spec is buildable. This deliberately
  * rejects freely; a person fixes the spec with `/factory edit`.
  */
+export function contentProblems(spec: JobSpec, require: readonly SpecField[]): Partial<Record<SpecField, string>> {
+  const problems: Partial<Record<SpecField, string>> = {};
+  const goal = spec.goal.replace(/^Relevant location: .*$/gm, "").trim();
+  if (require.includes("goal") && goal.length < MIN_GOAL_CHARS) problems.goal = `Goal is missing or too short (${goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`;
+  else if (goal && vague(goal)) problems.goal = "Goal is too vague: describe the requested change.";
+  if (require.includes("acceptance") && !spec.acceptance.length) problems.acceptance = "No acceptance criteria: list what must be true when the job is done.";
+  else if (spec.acceptance.some(isVagueCriterion)) problems.acceptance = "Acceptance criteria are too vague: describe observable outcomes.";
+  if (require.includes("verify") && !spec.verify.length) problems.verify = "No verify commands: give at least one command that exits 0 only when the change works.";
+  else if (spec.verify.some(isNoopCheck)) problems.verify = "Verify commands contain an obvious no-op or mask failures; use a real check.";
+  return problems;
+}
+
 export function triage(spec: JobSpec, require: readonly SpecField[] = ["goal", "acceptance", "verify"]): string[] {
-  const problems: string[] = [];
-  if (require.includes("goal") && spec.goal.length < MIN_GOAL_CHARS) problems.push(`Goal is missing or too short (${spec.goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`);
-  if (require.includes("acceptance") && !spec.acceptance.length) problems.push("No acceptance criteria: list what must be true when the job is done.");
-  if (require.includes("verify") && !spec.verify.length) problems.push("No verify commands: give at least one command that exits 0 only when the change works.");
+  const problems = Object.values(contentProblems(spec, require));
   for (const entry of spec.paths) {
     if (entry.startsWith("/") || entry.split("/").includes("..")) problems.push(`Path scope "${entry}" must be repo-relative and stay inside the repo.`);
   }
@@ -152,8 +186,10 @@ export function parseSpecText(text: string): JobSpec {
     const [, key, value] = match;
     if (LIST_KEYS.has(key)) {
       if (value.trim()) (input[key] as string[]).push(value.trim());
-    } else if (SCALAR_KEYS.has(key)) input[key] = value.trim();
-    else throw new Error(`Unknown header key "${key}". Use: ${[...SCALAR_KEYS, ...LIST_KEYS].join(", ")}.`);
+    } else if (SCALAR_KEYS.has(key)) {
+      if (key === "maxCostUsd" && value.trim() && positive(value) === undefined) throw new Error("maxCostUsd must be a positive number.");
+      input[key] = value.trim();
+    } else throw new Error(`Unknown header key "${key}". Use: ${[...SCALAR_KEYS, ...LIST_KEYS].join(", ")}.`);
   }
   const heading = body.findIndex((line) => /^#{1,6}\s*acceptance\b/i.test(line.trim()));
   const goalLines = heading === -1 ? body : body.slice(0, heading);

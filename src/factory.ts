@@ -8,48 +8,66 @@ import { DEFAULTS_DIR, FACTORY_DIRNAME, loadDefinition, type FactoryDefinition }
 import { defaultBase, mainCheckout, removeWorktree, resolveCommit } from "./git.ts";
 import { effectiveLimits, type EffectiveLimits } from "./limits.ts";
 import { defaultDeps, resolveGate, runJob, type PipelineDeps } from "./pipeline.ts";
-import { TERMINAL_STATUSES, triage, type Job, type JobSource, type JobSpec } from "./spec.ts";
-import { claimJob, costToday, createJob, listJobs, recoverOrphans, releaseJob, saveJob, setStatus } from "./store.ts";
+import { TERMINAL_STATUSES, triage, type Job, type JobSource, type JobSpec, type SpecReview } from "./spec.ts";
+import { claimJob, costToday, createJob, listJobs, loadJob, recoverOrphans, releaseJob, saveJob, setStatus } from "./store.ts";
 import { isTrusted } from "./trust.ts";
 
-function specProblems(spec: JobSpec, definition: FactoryDefinition): string[] {
+export function specProblems(spec: JobSpec, definition: FactoryDefinition): string[] {
   const problems = triage(spec, definition.specRequire);
-  if (definition.titlePattern && !definition.titlePattern.test(spec.title)) problems.push(`Title "${spec.title}" does not match spec.titlePattern ${definition.titlePattern} in factory.yaml.`);
-  if (spec.pipeline && !definition.pipelines[spec.pipeline]) problems.push(`Pipeline "${spec.pipeline}" is not defined (available: ${Object.keys(definition.pipelines).join(", ")}).`);
+  if (!spec.title.trim()) problems.push("A job needs a title.");
+  else if (definition.titlePattern && !definition.titlePattern.test(spec.title)) problems.push(`Title "${spec.title}" does not match spec.titlePattern ${definition.titlePattern} in factory.yaml.`);
+  if (spec.pipeline && !Object.hasOwn(definition.pipelines, spec.pipeline)) problems.push(`Pipeline "${spec.pipeline}" is not defined (available: ${Object.keys(definition.pipelines).join(", ")}).`);
   return problems;
 }
 
-export async function enqueue(cwd: string, spec: JobSpec, source: JobSource = { type: "manual" }): Promise<Job> {
-  const repo = await mainCheckout(cwd);
+export async function assessSpec(repo: string, spec: JobSpec) {
   const definition = loadDefinition(repo);
   const problems = specProblems(spec, definition);
-  const job = createJob({ repo, spec, source, status: problems.length ? "needs-spec" : "queued", problems, pipeline: spec.pipeline ?? definition.defaultPipeline });
-  if (!problems.length) await pinBase(job);
-  return job;
+  const base = spec.base ?? await defaultBase(repo);
+  let baseCommit: string | undefined;
+  let baseProblem: string | undefined;
+  try {
+    baseCommit = await resolveCommit(repo, base);
+  } catch {
+    baseProblem = `Base ref "${base}" does not resolve to a commit.`;
+    problems.push(baseProblem);
+  }
+  return { definition, problems, base, baseCommit, baseProblem, pipeline: spec.pipeline ?? definition.defaultPipeline };
 }
 
-/** Resolve the base ref to a commit now, so the job builds against what the person saw when queuing it. */
-async function pinBase(job: Job): Promise<void> {
-  try {
-    job.result.baseCommit = await resolveCommit(job.repo, job.spec.base ?? (await defaultBase(job.repo)));
-    saveJob(job);
-  } catch (error) {
-    job.problems = [`Base ref "${job.spec.base}" does not resolve: ${(error as Error).message}`];
-    setStatus(job, "needs-spec", job.problems[0]);
+export class SpecReviewChanged extends Error {}
+
+export async function enqueue(cwd: string, spec: JobSpec, source: JobSource = { type: "manual" }, options: {
+  review?: SpecReview;
+  draftProblems?: string[];
+  approved?: { base: string; baseCommit: string | undefined; definitionHash: string };
+} = {}): Promise<Job> {
+  const repo = await mainCheckout(cwd);
+  const { definition, problems, base, baseCommit, pipeline } = await assessSpec(repo, spec);
+  if (options.approved && (problems.length || options.approved.base !== base || options.approved.baseCommit !== baseCommit || options.approved.definitionHash !== definition.hash)) {
+    throw new SpecReviewChanged("The base or factory rules changed. Review the spec again before queueing.");
   }
+  const allProblems = [...new Set([...problems, ...(options.draftProblems ?? [])])];
+  const needsSpec = allProblems.length > 0;
+  return createJob({ repo, spec, source, review: options.review, status: needsSpec ? "needs-spec" : "queued", problems: allProblems, pipeline, baseCommit: needsSpec ? undefined : baseCommit });
 }
 
 export async function updateSpec(job: Job, spec: JobSpec): Promise<Job> {
-  if (!["needs-spec", "queued", "failed", "cancelled"].includes(job.status)) throw new Error(`Job ${job.id} is ${job.status}; only queued, failed, cancelled, or needs-spec jobs can be edited.`);
-  if (job.result.worktree) throw new Error(`Job ${job.id} already has a worktree; clean it first (/factory clean ${job.id}) or queue a new job.`);
-  const definition = loadDefinition(job.repo);
-  job.spec = spec;
-  job.problems = specProblems(spec, definition);
-  job.progress = { pipeline: spec.pipeline ?? definition.defaultPipeline, stepRuns: {}, totalRuns: 0 };
-  job.result = { costUsd: job.result.costUsd };
-  setStatus(job, job.problems.length ? "needs-spec" : "queued", "spec edited");
-  if (!job.problems.length) await pinBase(job);
-  return job;
+  const { problems, pipeline, baseCommit } = await assessSpec(job.repo, spec);
+  if (!claimJob(job.id)) throw new Error(`Job ${job.id} is in use; try editing it again later.`);
+  try {
+    const current = loadJob(job.id);
+    if (!current || current.history.length !== job.history.length) throw new Error(`Job ${job.id} changed while editing; reopen it to try again.`);
+    if (!["needs-spec", "queued", "failed", "cancelled"].includes(current.status)) throw new Error(`Job ${job.id} is ${current.status}; only queued, failed, cancelled, or needs-spec jobs can be edited.`);
+    if (current.result.worktree) throw new Error(`Job ${job.id} already has a worktree; clean it first (/factory clean ${job.id}) or queue a new job.`);
+    current.spec = spec;
+    current.problems = problems;
+    current.progress = { pipeline, stepRuns: {}, totalRuns: 0 };
+    current.result = { costUsd: current.result.costUsd, baseCommit: problems.length ? undefined : baseCommit };
+    return setStatus(current, problems.length ? "needs-spec" : "queued", "spec edited");
+  } finally {
+    releaseJob(job.id);
+  }
 }
 
 /**
@@ -95,6 +113,8 @@ export async function initFactoryDir(cwd: string): Promise<string> {
 
 export type DrainOptions = {
   repo: string;
+  /** Queue entries authorized by the caller, including their exact queue generation. */
+  authorized?: ReadonlyMap<string, number>;
   /** Stop after starting this many jobs. */
   limit?: number;
   signal?: AbortSignal;
@@ -108,6 +128,15 @@ export type DrainOptions = {
 
 export type DrainSummary = { finished: Job[]; skipped: string[] };
 
+/** Recover abandoned jobs before capturing the authorized queue. */
+export function authorizeDrain(repo: string, onNote?: DrainOptions["onNote"]): ReadonlyMap<string, number> {
+  const recovered = recoverOrphans(repo);
+  // Every status change, including an edit of a queued spec, appends a history event.
+  const authorized = new Map(listJobs({ repo, statuses: ["queued"] }).map((job) => [job.id, job.history.length]));
+  for (const job of recovered) onNote?.(`Recovered ${job.id} from an interrupted run.`);
+  return authorized;
+}
+
 export async function drain(options: DrainOptions): Promise<DrainSummary> {
   const { signal } = options;
   // Jobs store the realpath of the main checkout; match that whatever path the caller passed.
@@ -118,7 +147,7 @@ export async function drain(options: DrainOptions): Promise<DrainSummary> {
   const deps = options.deps ?? defaultDeps;
   const finished: Job[] = [];
   const skipped: string[] = [];
-  for (const job of recoverOrphans(repo)) options.onNote?.(`Recovered ${job.id} from an interrupted run.`);
+  const authorized = options.authorized ?? authorizeDrain(repo, options.onNote);
   let started = 0;
   const startedIds = new Set<string>();
 
@@ -131,13 +160,18 @@ export async function drain(options: DrainOptions): Promise<DrainSummary> {
       if (!skipped.includes(note)) skipped.push(note);
       return undefined;
     }
-    for (const job of listJobs({ repo, statuses: ["queued"] })) {
-      if (startedIds.has(job.id)) continue;
-      if (!job.result.baseCommit) {
-        setStatus(job, "needs-spec", "no pinned base commit; edit the job");
+    for (const [id, generation] of authorized) {
+      if (startedIds.has(id) || !claimJob(id)) continue;
+      const job = loadJob(id);
+      if (!job || job.repo !== repo || job.status !== "queued" || job.history.length !== generation) {
+        releaseJob(id);
         continue;
       }
-      if (!claimJob(job.id)) continue;
+      if (!job.result.baseCommit) {
+        setStatus(job, "needs-spec", "no pinned base commit; edit the job");
+        releaseJob(id);
+        continue;
+      }
       started++;
       startedIds.add(job.id);
       return job;

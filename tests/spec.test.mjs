@@ -48,10 +48,11 @@ test("the empty template parses but fails triage on every missing part", () => {
 test("rejects unknown header keys and missing titles", () => {
   assert.throws(() => parseSpecText("title: x\nbogus: y\n---\n"), /Unknown header key "bogus"/);
   assert.throws(() => normalizeSpec({ goal: "x" }), /title/);
+  assert.throws(() => parseSpecText("title: demo\nmaxCostUsd: 0\n---\n"), /positive number/);
 });
 
 test("triage rejects scope paths that escape the repo", () => {
-  const spec = normalizeSpec({ title: "x", goal: "a goal that is long enough to pass", acceptance: ["a"], verify: ["true"], paths: ["../other", "/etc"] });
+  const spec = parseSpecText(TEXT.replace("paths: src/greet", "paths: ../other\npaths: /etc"));
   assert.equal(triage(spec).length, 2);
 });
 
@@ -65,6 +66,16 @@ test("triage honors spec.require", () => {
   const spec = normalizeSpec({ title: "x", goal: "a goal that is long enough to pass" });
   assert.deepEqual(triage(spec, ["goal"]), []);
   assert.equal(triage(spec).length, 2);
+});
+
+test("triage rejects supplied placeholders even when the fields are optional", () => {
+  const spec = normalizeSpec({ title: "demo", goal: "Make everything work correctly.", acceptance: ["Works as expected", "TBD"], verify: ["echo done"] });
+  assert.deepEqual(triage(normalizeSpec({ title: "demo" }), []), []);
+  assert.match(triage(spec, []).join("\n"), /Goal is too vague[\s\S]*Acceptance criteria are too vague[\s\S]*no-op/);
+  for (const command of ["true", ":", "exit 0", "npm test || true", "true || npm test", "npm test || echo failed", "npm test; exit 0", "echo done && true", "node --version", "sh -c 'true'"]) {
+    assert.match(triage({ ...parseSpecText(TEXT), verify: [command] }).join("\n"), /no-op/, command);
+  }
+  assert.deepEqual(triage({ ...parseSpecText(TEXT), verify: ["grep -q hello greet.txt && echo passed"] }), []);
 });
 
 test("command steps expand the spec's verify and setup lists", () => {
