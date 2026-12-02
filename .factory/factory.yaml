@@ -10,7 +10,7 @@ spec:
 
 pipelines:
   draft-pr:
-    description: Plan, implement, check scope and tests, then open a draft PR.
+    description: Plan, implement, repair failed checks, then open a draft PR.
     steps:
       plan:
         type: agent
@@ -56,6 +56,14 @@ pipelines:
         run:
           - "{{spec.verify}}"
           - pnpm check
+        on: { pass: openpr, fail: fix }
+      fix:
+        type: agent
+        worker: builder
+        requireChanges: true
+        maxRuns: 2
+        on: { pass: scope }
+        prompt: prompts/fix.md
       openpr:
         type: pr
         draft: true
