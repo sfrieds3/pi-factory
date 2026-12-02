@@ -136,6 +136,7 @@ pi install ~/code/pi-factory
 | `/factory add [title]` | Write a spec in the editor and queue it |
 | `/factory from-tdo [ref]` | Draft a spec from a [tdo](https://github.com/sfrieds3/tdo) item, edit, and queue it |
 | `/factory list` / `show <id>` | Jobs for this repo / details, step runs, findings, brief |
+| `/factory monitor` | Open the live queue and job details in Pi |
 | `/factory edit <id>` | Fix a `needs-spec`, `failed`, or `queued` job |
 | `/factory drain [n]` / `stop` | Run queued jobs in the background / stop; in-flight jobs requeue at their step |
 | `/factory approve <id>` / `reject <id> [why]` | Resolve a job waiting at a gate |
@@ -145,6 +146,14 @@ pi install ~/code/pi-factory
 | `/factory init` / `check` / `trust` | Create, validate and summarize, approve the repo's `.factory/` |
 
 Agents can queue jobs with the `factory_enqueue` tool when you ask them to. In a repo with its own `.factory/`, the extension also adds a short system-prompt section naming its pipelines, so the agent offers to queue well-scoped work there instead of implementing it inline (it never starts a drain on its own).
+
+### Live monitor
+
+Open `/factory monitor` in interactive Pi. Use **↑/↓** to select a job in the current repo's status groups, **←/→** to select a step run, **PgUp/PgDn** to browse recorded step outcomes, and **l** to toggle the live tail of that run's event log. The tail shows only recent complete events; details show the latest tool reported by the current child step when available.
+
+From details, **a** approves a waiting gate, **r** rejects it, and **t** retries an eligible job at its current step. **c** asks for confirmation before cancelling (**y** to confirm, **n** to decline). A cancelled job's active step may finish and record its cost, but the pipeline won't advance. **b** opens the brief, **w** opens the worktree, and **p** opens the PR using the system opener (`open` on macOS or `xdg-open` on Linux). Unavailable targets and disabled actions are marked in the view.
+
+Spend is recorded spend, not a live estimate. The job cap is the lower of its spec cap (if set) and the effective job cap. Daily spend uses the drain's accounting across all repos: the accumulated cost of jobs updated since local midnight. Caps come from the active drain for this repo when one exists, otherwise from the effective settings. **Esc** or **q** closes the view and stops polling without starting, restarting, or stopping a drain. Opening the monitor does not require trust.
 
 ### Job spec format
 

@@ -13,7 +13,7 @@ import { SPEC_COMMAND_LISTS, type AgentStep, type CommandStep, type FactoryDefin
 import { changedFiles, commitAll, createWorktree, diffstat, diffText, noPushEnv, outOfScope, run } from "./git.ts";
 import type { EffectiveLimits } from "./limits.ts";
 import { slugify, type Job } from "./spec.ts";
-import { runsDir, saveJob, setStatus } from "./store.ts";
+import { eventLogPath, loadJob, runsDir, saveJob, setStatus } from "./store.ts";
 import { renderTemplate, type TemplateVar } from "./template.ts";
 import { workerArgs } from "./workers.ts";
 
@@ -136,12 +136,13 @@ async function runAgentStep(ctx: Context, step: AgentStep): Promise<StepResult> 
   const runNo = job.progress.stepRuns[step.name];
   const budget = Math.min(remainingBudget(ctx), worker.maxCostUsd ?? Infinity);
   const prompt = (await renderTemplate(step.prompt, resolver(ctx, step.name))) + UNATTENDED_RULES + (step.outcome === "verdict" ? `\n${VERDICT_CONTRACT}` : "");
+  ensureNotCancelled(job);
   fs.writeFileSync(path.join(dir, `${step.name}-${runNo}.prompt.md`), prompt, { mode: 0o600 });
   const result = await deps.runChild({
     cwd: worktree,
     prompt,
     sessionPath: path.join(dir, `${step.name}-${runNo}.jsonl`),
-    logPath: path.join(dir, `${step.name}-${runNo}.events.jsonl`),
+    logPath: eventLogPath(job, step.name, runNo),
     model: step.model ?? worker.model,
     thinking: step.thinking ?? worker.thinking,
     tools: worker.tools,
@@ -153,6 +154,7 @@ async function runAgentStep(ctx: Context, step: AgentStep): Promise<StepResult> 
   });
   job.result.costUsd += result.costUsd;
   if (result.text) job.result.lastOutput = result.text;
+  ensureNotCancelled(job);
   saveJob(job);
   if (result.stopped === "aborted") throw new AbortedError();
   if (worker.requireModel) {
@@ -187,6 +189,32 @@ async function runScopeStep(ctx: Context, step: Step): Promise<StepResult> {
 
 class AbortedError extends Error {}
 
+class CancelledError extends Error {
+  readonly job: Job;
+
+  constructor(job: Job) {
+    super(`Job ${job.id} was cancelled.`);
+    this.job = job;
+  }
+}
+
+function cancelledJob(job: Job, createdWorktree?: { branch: string; worktree: string }): Job | undefined {
+  const current = loadJob(job.id);
+  // Look for a new cancel event, including when a retry has already requeued the job.
+  if (!current || !(job.status === "cancelled" || current.history.slice(job.history.length).some((event) => event.status === "cancelled"))) return;
+  const costUsd = Math.max(job.result.costUsd, current.result.costUsd);
+  if (costUsd !== current.result.costUsd || createdWorktree) {
+    Object.assign(current.result, createdWorktree, { costUsd });
+    saveJob(current);
+  }
+  return current;
+}
+
+function ensureNotCancelled(job: Job, createdWorktree?: { branch: string; worktree: string }): void {
+  const current = cancelledJob(job, createdWorktree);
+  if (current) throw new CancelledError(current);
+}
+
 /** "provider/*" matches any model from that provider. */
 export function modelMatches(required: string, used: string): boolean {
   return required.endsWith("/*") ? used.startsWith(required.slice(0, -1)) : used === required;
@@ -204,6 +232,7 @@ async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
   const render = async (template: string) => (await renderTemplate(template, resolver(ctx, step.name))).trim();
   if (!(await changedFiles(worktree, job.result.baseCommit!)).length) return { outcome: "fail", findings: [`Step ${step.name}: nothing to open a PR for; the branch has no changes.`] };
 
+  ensureNotCancelled(job);
   const push = await run("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
   if (push.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: git push to ${step.remote} failed: ${(push.stderr || push.stdout).trim().slice(-800)}`] };
 
@@ -218,6 +247,7 @@ async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
     if (created.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: gh pr create failed: ${(created.stderr || created.stdout).trim().slice(-800)}`] };
     url = created.stdout.trim().split("\n").filter(Boolean).at(-1) ?? "";
   }
+  ensureNotCancelled(job);
   job.result.prUrl = url;
   saveJob(job);
   return { outcome: "pass", findings: [], output: url, note: url };
@@ -226,18 +256,21 @@ async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
 async function prepareWorktree(ctx: Context): Promise<Job | undefined> {
   const { job, definition, limits, dir } = ctx;
   if (job.result.worktree && fs.existsSync(job.result.worktree)) return undefined;
-  const { branch, worktree } = worktreePaths(job, limits.branchPrefix);
+  const paths = worktreePaths(job, limits.branchPrefix);
   try {
-    await createWorktree(job.repo, branch, worktree, job.result.baseCommit!);
+    await createWorktree(job.repo, paths.branch, paths.worktree, job.result.baseCommit!);
   } catch (error) {
+    ensureNotCancelled(job);
     return fail(job, `Could not create the worktree: ${(error as Error).message}`);
   }
-  Object.assign(job.result, { branch, worktree });
+  ensureNotCancelled(job, paths);
+  Object.assign(job.result, paths);
   saveJob(job);
   const setup = [...definition.setup, ...job.spec.setup];
   if (setup.length) {
     ctx.deps.onProgress?.(job, "setup");
-    const result = await runCommands(setup, worktree, limits.commandTimeoutMinutes * 60_000, path.join(dir, "setup.log"), ctx.signal);
+    const result = await runCommands(setup, paths.worktree, limits.commandTimeoutMinutes * 60_000, path.join(dir, "setup.log"), ctx.signal);
+    ensureNotCancelled(job);
     if (ctx.signal?.aborted) throw new AbortedError();
     if (!result.ok) return fail(job, `Setup failed: ${result.failed}`);
   }
@@ -245,14 +278,16 @@ async function prepareWorktree(ctx: Context): Promise<Job | undefined> {
 }
 
 export async function runJob(job: Job, definition: FactoryDefinition, limits: EffectiveLimits, deps: PipelineDeps = defaultDeps, signal?: AbortSignal): Promise<Job> {
-  const pipeline = definition.pipelines[job.progress.pipeline];
-  if (!pipeline) return fail(job, `Pipeline "${job.progress.pipeline}" is not defined in ${definition.root}.`);
-  const dir = runsDir(job.id);
-  fs.mkdirSync(dir, { recursive: true });
-  const ctx: Context = { job, definition, pipeline, limits, deps, signal, dir };
   try {
+    ensureNotCancelled(job);
+    const pipeline = definition.pipelines[job.progress.pipeline];
+    if (!pipeline) return fail(job, `Pipeline "${job.progress.pipeline}" is not defined in ${definition.root}.`);
+    const dir = runsDir(job.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const ctx: Context = { job, definition, pipeline, limits, deps, signal, dir };
     const failed = await prepareWorktree(ctx);
     if (failed) return failed;
+    ensureNotCancelled(job);
     job.progress.step ??= pipeline.start;
     setStatus(job, "running", `step ${job.progress.step}`);
 
@@ -269,6 +304,7 @@ export async function runJob(job: Job, definition: FactoryDefinition, limits: Ef
         // Park here until a person approves or rejects; the drain moves on to other jobs.
         job.progress.waitingMessage = step.message;
         await writeBrief(job, pipeline);
+        ensureNotCancelled(job);
         return setStatus(job, "waiting", `gate ${stepName}: ${step.message}`);
       }
 
@@ -276,15 +312,20 @@ export async function runJob(job: Job, definition: FactoryDefinition, limits: Ef
       job.progress.totalRuns++;
       saveJob(job);
       deps.onProgress?.(job, stepName);
+      ensureNotCancelled(job);
       const result = step.type === "agent" ? await runAgentStep(ctx, step) : step.type === "command" ? await runCommandStep(ctx, step) : step.type === "pr" ? await runPrStep(ctx, step) : await runScopeStep(ctx, step);
+      ensureNotCancelled(job);
       const next = advance(job, step, result);
       if (next === "done") {
         await writeBrief(job, pipeline);
+        ensureNotCancelled(job);
         return setStatus(job, "ready", job.result.findings?.length ? "ready; needs a manual look" : "ready for review");
       }
       if (next === "failed") return fail(job, `Step ${stepName} → failed (${result.outcome}).\n${result.findings.map((finding) => `- ${finding}`).join("\n")}`);
     }
   } catch (error) {
+    const cancelled = error instanceof CancelledError ? error.job : cancelledJob(job);
+    if (cancelled) return cancelled;
     if (error instanceof AbortedError || signal?.aborted) return setStatus(job, "queued", "drain stopped; will resume at this step");
     throw error;
   }
