@@ -1,0 +1,61 @@
+version: 1
+defaultPipeline: draft-pr
+
+setup:
+  - pnpm install --frozen-lockfile
+
+spec:
+  require: [goal, acceptance, verify]
+  titlePattern: '^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]+\))?!?: \S.*$'
+
+pipelines:
+  draft-pr:
+    description: Plan, implement, check scope and tests, then open a draft PR.
+    steps:
+      plan:
+        type: agent
+        worker: planner
+        commit: false
+        prompt: |
+          Plan the smallest change that meets this job's acceptance criteria. Read the relevant source and tests; do not edit files. Return a concise implementation plan naming the files, tests, and any risks the builder should check.
+
+          Job: {{spec.title}}
+          Goal: {{spec.goal}}
+          Acceptance criteria:
+          {{spec.acceptance}}
+          Verification:
+          {{spec.verify}}
+          {{#spec.paths}}
+          Allowed paths:
+          {{spec.paths}}
+          {{/spec.paths}}
+      build:
+        type: agent
+        worker: builder
+        requireChanges: true
+        prompt: |
+          Implement the job below. Use the planner's handoff as guidance, but verify its assumptions against the source. Make the smallest change that satisfies the acceptance criteria and run targeted tests before handing off.
+
+          Job: {{spec.title}}
+          Goal: {{spec.goal}}
+          Acceptance criteria:
+          {{spec.acceptance}}
+          Verification:
+          {{spec.verify}}
+          {{#spec.paths}}
+          Change files only under these paths:
+          {{spec.paths}}
+          {{/spec.paths}}
+
+          Planner's handoff:
+          {{lastOutput}}
+      scope:
+        type: scope
+      check:
+        type: command
+        run:
+          - "{{spec.verify}}"
+          - pnpm check
+      openpr:
+        type: pr
+        draft: true

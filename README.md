@@ -2,7 +2,7 @@
 
 A local AI factory for [Pi](https://github.com/earendil-works/pi). Queue well-specified coding jobs; child Pi agents carry each one through a pipeline you define in YAML (build, check, review, fix, wait for you) in its own git worktree; you come back to a stack of local branches ready for review.
 
-Nothing is pushed or merged. The factory produces branches and briefs; you decide what lands.
+By default the factory produces local branches and briefs. A trusted pipeline can also push a job branch and open a PR; the factory never merges it.
 
 ## The repo's `.factory/`
 
@@ -170,6 +170,8 @@ Header keys: `title`, `pipeline`, `base`, `maxCostUsd`, and repeatable `verify`,
 Your caps live in `"factory"` in `~/.pi/agent/settings.json`: `maxConcurrent`, `maxCostUsdPerJob` (default 5), `maxCostUsdPerDay` (default 25), `maxSteps`, `commandTimeoutMinutes`, `branchPrefix`. State lives in `~/.pi/state/factory` (`PI_FACTORY_DIR` overrides it): `jobs/*.json`, `trust.json`, and `runs/<id>/` with each step's rendered prompt, child session, event log, command logs, and the brief.
 
 ## Development
+
+This repo's `draft-pr` pipeline uses a read-only planner, passes its plan to the builder, checks the job's path scope and verification commands, and runs `pnpm check` before opening a draft PR. Job titles must use Conventional Commits format to match CI. Run `/factory check` to inspect the pipeline and `/factory trust` to approve it before draining jobs.
 
 ```sh
 just check    # typecheck + tests

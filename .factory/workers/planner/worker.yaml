@@ -1,0 +1,2 @@
+description: Inspects the repo and writes a plan for the builder without editing files.
+tools: [read, grep, find, ls]
