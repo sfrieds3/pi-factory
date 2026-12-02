@@ -10,7 +10,7 @@ const requireFromPi = createRequire(import.meta.resolve("@earendil-works/pi-codi
 const { createJiti } = requireFromPi("jiti");
 const extension = await createJiti(import.meta.url).import("../extensions/factory.ts");
 
-function harness({ editorText } = {}) {
+function harness({ editorText, child = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-ext-")));
   process.env.PI_FACTORY_DIR = path.join(dir, "state");
   process.env.PI_AGENT_DIR = path.join(dir, "agent");
@@ -39,7 +39,15 @@ function harness({ editorText } = {}) {
       async select() { return undefined; },
     },
   };
-  extension.default(pi);
+  const inheritedChild = process.env.PI_FACTORY_CHILD;
+  if (child) process.env.PI_FACTORY_CHILD = "1";
+  else delete process.env.PI_FACTORY_CHILD;
+  try {
+    extension.default(pi);
+  } finally {
+    if (inheritedChild === undefined) delete process.env.PI_FACTORY_CHILD;
+    else process.env.PI_FACTORY_CHILD = inheritedChild;
+  }
   const emit = async (name, event) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); return event; };
   return { repo, tools, commands, notifications, ctx, emit };
 }
@@ -51,14 +59,9 @@ test("registers /factory and the factory_enqueue tool", () => {
 });
 
 test("does nothing inside a factory child", () => {
-  process.env.PI_FACTORY_CHILD = "1";
-  try {
-    const h = harness();
-    assert.equal(h.commands.size, 0);
-    assert.equal(h.tools.length, 0);
-  } finally {
-    delete process.env.PI_FACTORY_CHILD;
-  }
+  const h = harness({ child: true });
+  assert.equal(h.commands.size, 0);
+  assert.equal(h.tools.length, 0);
 });
 
 test("/factory add queues an editor spec and /factory list shows it", async () => {

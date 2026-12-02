@@ -20,8 +20,8 @@ import { workerArgs } from "./workers.ts";
 export type PipelineDeps = {
   runChild: (options: ChildOptions) => Promise<ChildResult>;
   onProgress?: (job: Job, text: string) => void;
-  /** Program used for PR steps; tests substitute a fake. */
-  ghCommand?: string;
+  /** Command runner for PR steps; tests substitute publishing calls without pushing. */
+  runPrCommand?: typeof run;
 };
 
 export const defaultDeps: PipelineDeps = { runChild };
@@ -228,22 +228,22 @@ async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
   const { job } = ctx;
   const worktree = job.result.worktree!;
   const branch = job.result.branch!;
-  const gh = ctx.deps.ghCommand ?? "gh";
+  const runPrCommand = ctx.deps.runPrCommand ?? run;
   const render = async (template: string) => (await renderTemplate(template, resolver(ctx, step.name))).trim();
   if (!(await changedFiles(worktree, job.result.baseCommit!)).length) return { outcome: "fail", findings: [`Step ${step.name}: nothing to open a PR for; the branch has no changes.`] };
 
   ensureNotCancelled(job);
-  const push = await run("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
+  const push = await runPrCommand("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
   if (push.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: git push to ${step.remote} failed: ${(push.stderr || push.stdout).trim().slice(-800)}`] };
 
-  const existing = await run(gh, ["pr", "view", branch, "--json", "url,state", "--jq", "select(.state==\"OPEN\") | .url"], { cwd: worktree, timeoutMs: 60_000 });
+  const existing = await runPrCommand("gh", ["pr", "view", branch, "--json", "url,state", "--jq", "select(.state==\"OPEN\") | .url"], { cwd: worktree, timeoutMs: 60_000 });
   let url = existing.code === 0 ? existing.stdout.trim() : "";
   if (!url) {
     const args = ["pr", "create", "--head", branch, "--title", await render(step.title), "--body", await render(step.body)];
     if (step.base) args.push("--base", step.base);
     if (step.draft) args.push("--draft");
     for (const label of step.labels) args.push("--label", label);
-    const created = await run(gh, args, { cwd: worktree, timeoutMs: 120_000 });
+    const created = await runPrCommand("gh", args, { cwd: worktree, timeoutMs: 120_000 });
     if (created.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: gh pr create failed: ${(created.stderr || created.stdout).trim().slice(-800)}`] };
     url = created.stdout.trim().split("\n").filter(Boolean).at(-1) ?? "";
   }
