@@ -4,7 +4,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { FAIL, PASS, sandbox } from "./helpers.mjs";
 
-const { enqueue, drain, retry, clean, approve } = await import("../src/factory.ts");
+const { enqueue, drain, retry, cancel, clean, approve } = await import("../src/factory.ts");
 const { DEFAULT_LIMITS } = await import("../src/limits.ts");
 const store = await import("../src/store.ts");
 const { normalizeSpec } = await import("../src/spec.ts");
@@ -114,6 +114,36 @@ test("the daily budget stops a drain before it starts jobs", async () => {
   assert.match(summary.skipped[0], /Daily budget/);
 });
 
+test("cancelling a running job survives child completion and retains spend", async () => {
+  const s = sandbox();
+  const job = await enqueue(s.repo, spec());
+  const started = Promise.withResolvers();
+  const child = Promise.withResolvers();
+  const draining = go(s, {
+    deps: {
+      runChild: () => {
+        started.resolve();
+        return child.promise;
+      },
+    },
+  });
+  await started.promise;
+  try {
+    const running = store.loadJob(job.id);
+    assert.equal(running.status, "running");
+    assert.equal(cancel(running).status, "cancelled");
+    assert.equal(store.loadJob(job.id).status, "cancelled");
+  } finally {
+    child.resolve({ ok: true, text: "done", costUsd: 0.25, turns: 1, models: [] });
+  }
+  const [done] = (await draining).finished;
+  assert.equal(done.status, "cancelled");
+  assert.deepEqual(done, store.loadJob(job.id));
+  assert.equal(done.result.costUsd, 0.25);
+  assert.deepEqual(done.progress.stepRuns, { build: 1 });
+  assert.equal(done.history.at(-1).note, "cancelled by user");
+});
+
 test("orphaned jobs from a dead process are requeued and resume", async () => {
   const s = sandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
   const job = await enqueue(s.repo, spec());
@@ -146,10 +176,17 @@ test("retry resumes at the failed step on the same worktree; clean keeps a ready
   let [done] = (await go(s)).finished;
   assert.equal(done.status, "failed");
   const failedAt = done.progress.step;
+  const firstLog = store.eventLogPath(done, failedAt, 1);
+  assert.equal(path.basename(firstLog), `${failedAt}-1.events.jsonl`);
+  const firstLogContent = fs.readFileSync(firstLog, "utf8");
   retry(done);
   assert.equal(done.progress.step, failedAt);
+  const retryLog = store.eventLogPath(done, failedAt, 1);
+  assert.notEqual(retryLog, firstLog);
   [done] = (await go(s)).finished;
   assert.equal(done.status, "ready", done.result.failure);
+  assert.ok(fs.statSync(retryLog).size > 0);
+  assert.equal(fs.readFileSync(firstLog, "utf8"), firstLogContent);
   assert.equal(s.calls().filter((call) => call.role === "build").length, 1, "retry does not rebuild from scratch");
   const { worktree, branch } = done.result;
   await clean(done, { keepBranch: true });

@@ -9,7 +9,7 @@ import { defaultBase, mainCheckout, removeWorktree, resolveCommit } from "./git.
 import { effectiveLimits, type EffectiveLimits } from "./limits.ts";
 import { defaultDeps, resolveGate, runJob, type PipelineDeps } from "./pipeline.ts";
 import { TERMINAL_STATUSES, triage, type Job, type JobSource, type JobSpec } from "./spec.ts";
-import { claimJob, costToday, createJob, listJobs, recoverOrphans, releaseJob, saveJob, setStatus } from "./store.ts";
+import { claimJob, costToday, createJob, listJobs, loadJob, recoverOrphans, releaseJob, saveJob, setStatus } from "./store.ts";
 import { isTrusted } from "./trust.ts";
 
 function specProblems(spec: JobSpec, definition: FactoryDefinition): string[] {
@@ -67,6 +67,7 @@ export function retry(job: Job, options: { fromStart?: boolean } = {}): Job {
 }
 
 export function cancel(job: Job): Job {
+  Object.assign(job, loadJob(job.id));
   if (TERMINAL_STATUSES.includes(job.status)) throw new Error(`Job ${job.id} is already ${job.status}.`);
   return setStatus(job, "cancelled", "cancelled by user");
 }

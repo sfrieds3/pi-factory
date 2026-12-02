@@ -11,16 +11,15 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { DefinitionError, describeDefinition, loadDefinition, repoFactoryDir } from "../src/definition.ts";
 import { approve, cancel, clean, drain, enqueue, initFactoryDir, retry, updateSpec } from "../src/factory.ts";
-import { effectiveLimits } from "../src/limits.ts";
+import { effectiveLimits, type EffectiveLimits } from "../src/limits.ts";
 import { isTrusted, trust } from "../src/trust.ts";
 import { mainCheckout, run } from "../src/git.ts";
 import { formatSpecText, normalizeSpec, parseSpecText, type Job, type JobStatus } from "../src/spec.ts";
 import { costToday, findJob, listJobs } from "../src/store.ts";
+import { createMonitor, STATUS_ORDER } from "./monitor.ts";
 
 const STATUS_KEY = "factory";
 const MESSAGE_TYPE = "factory";
-
-const STATUS_ORDER: JobStatus[] = ["running", "waiting", "queued", "needs-spec", "ready", "failed", "cancelled"];
 
 function line(job: Job): string {
   const cost = job.result.costUsd ? ` $${job.result.costUsd.toFixed(2)}` : "";
@@ -52,13 +51,14 @@ export function formatJob(job: Job): string {
   return lines.join("\n");
 }
 
-const SUBCOMMANDS = ["add", "list", "show", "edit", "drain", "stop", "approve", "reject", "retry", "cancel", "clean", "from-tdo", "init", "check", "trust", "help"];
+const SUBCOMMANDS = ["add", "list", "show", "monitor", "edit", "drain", "stop", "approve", "reject", "retry", "cancel", "clean", "from-tdo", "init", "check", "trust", "help"];
 
 const HELP = [
   "/factory add [title]        write a job spec in the editor and queue it",
   "/factory from-tdo [ref]     turn a tdo item into a job spec (opens the editor)",
   "/factory list               jobs for this repo",
   "/factory show <id>          details, findings, brief",
+  "/factory monitor           live queue, step logs, budgets, and actions",
   "/factory edit <id>          fix a needs-spec, failed, or queued job",
   "/factory drain [n]          build queued jobs in the background (optionally only n)",
   "/factory stop               stop the running drain; in-flight jobs go back to the queue",
@@ -76,7 +76,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
   // Factory children are plain Pi sessions; never let them start factories of their own.
   if (process.env.PI_FACTORY_CHILD === "1") return;
 
-  let draining: { controller: AbortController; repo: string; progress: Map<string, string> } | undefined;
+  let draining: { controller: AbortController; repo: string; progress: Map<string, string>; limits: EffectiveLimits } | undefined;
 
   function renderStatus(ctx: ExtensionContext): void {
     if (!ctx.hasUI) return;
@@ -114,7 +114,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
     const queued = listJobs({ repo, statuses: ["queued"] }).length;
     if (!queued) return "Nothing queued.";
     const controller = new AbortController();
-    const state = { controller, repo, progress: new Map<string, string>() };
+    const state = { controller, repo, progress: new Map<string, string>(), limits };
     draining = state;
     renderStatus(ctx);
     void drain({
@@ -205,6 +205,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
       const rest = restParts.join(" ");
       const notify = (text: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(text, level);
       try {
+        if (sub === "monitor" && (!ctx.hasUI || ctx.mode !== "tui")) return notify("/factory monitor requires an interactive Pi UI.", "warning");
         const repo = await repoFor(ctx);
         const needJob = () => {
           if (!rest) throw new Error(`Usage: /factory ${sub} <id>`);
@@ -220,6 +221,16 @@ export default function factoryExtension(pi: ExtensionAPI) {
             return notify(formatList(listJobs({ repo })));
           case "show":
             return notify(formatJob(needJob()));
+          case "monitor":
+            return await ctx.ui.custom<void>((tui, _theme, _keys, done) => createMonitor({
+              repo, tui, done,
+              drainLimits: () => draining?.repo === repo ? draining.limits : undefined,
+              openTarget: async (target) => {
+                const program = process.platform === "darwin" ? "open" : "xdg-open";
+                const result = await pi.exec(program, [target], { cwd: repo, timeout: 10_000, maxBuffer: 4096 });
+                if (result.code !== 0) throw new Error(result.stderr.trim() || `${program} exited with code ${result.code}`);
+              },
+            }), { overlay: true, overlayOptions: { width: "96%", margin: 1 } });
           case "add": {
             const spec = await editSpec(ctx, "Factory job spec", formatSpecText({ title: rest }));
             if (!spec) return notify("Cancelled.");
