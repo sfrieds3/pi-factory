@@ -46,6 +46,8 @@ export type JobResult = {
   lastOutput?: string;
   failure?: string;
   briefPath?: string;
+  /** Set by a pr step. */
+  prUrl?: string;
 };
 
 export type JobProgress = {

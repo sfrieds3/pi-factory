@@ -37,6 +37,8 @@ export type ChildResult = {
   /** Why the child stopped early, when it did. */
   stopped?: "budget" | "timeout" | "aborted" | "error";
   error?: string;
+  /** provider/model of the assistant messages actually produced, in order of first use. */
+  models: string[];
 };
 
 export function buildChildArgs(options: Pick<ChildOptions, "sessionPath" | "model" | "thinking" | "tools" | "prompt" | "extraArgs">): string[] {
@@ -71,6 +73,7 @@ export function runChild(options: ChildOptions): Promise<ChildResult> {
     let costUsd = 0;
     let turns = 0;
     let lastText = "";
+    const models: string[] = [];
     let lastError: string | undefined;
     let stopped: ChildResult["stopped"];
     let buffer = Buffer.alloc(0);
@@ -97,6 +100,8 @@ export function runChild(options: ChildOptions): Promise<ChildResult> {
         if (typeof cost === "number" && Number.isFinite(cost)) costUsd += cost;
         const text = messageText(message);
         if (text.trim()) lastText = text;
+        const used = typeof (message as any).provider === "string" && typeof (message as any).model === "string" ? `${(message as any).provider}/${(message as any).model}` : undefined;
+        if (used && !models.includes(used)) models.push(used);
         if (message.stopReason === "error") lastError = message.errorMessage || "model error";
         if (options.maxCostUsd && costUsd >= options.maxCostUsd) stop("budget");
       } else if (record.type === "tool_execution_start") {
@@ -131,7 +136,7 @@ export function runChild(options: ChildOptions): Promise<ChildResult> {
       options.signal?.removeEventListener("abort", onAbort);
       log.end();
       const error = spawnError?.message ?? (stopped ? undefined : code !== 0 ? `pi exited with code ${code}: ${stderrTail.trim().slice(-800)}` : lastError);
-      resolve({ ok: !stopped && !error, text: lastText, costUsd, turns, ...(stopped ? { stopped } : error ? { stopped: "error" as const } : {}), ...(error ? { error } : {}) });
+      resolve({ ok: !stopped && !error, text: lastText, costUsd, turns, models, ...(stopped ? { stopped } : error ? { stopped: "error" as const } : {}), ...(error ? { error } : {}) });
     };
     child.on("error", (error) => finish(null, error));
     child.on("close", (code) => finish(code));

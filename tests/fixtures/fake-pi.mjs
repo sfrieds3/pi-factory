@@ -18,7 +18,8 @@ emit({ type: "session", version: 3 });
 for (const [file, content] of Object.entries(step.write ?? {})) fs.writeFileSync(file, content);
 if (step.toolCall) emit({ type: "tool_execution_start", toolName: "bash", args: { command: step.toolCall } });
 for (const cost of step.costs ?? [0.01]) {
-  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: step.text ?? "done" }], usage: { cost: { total: cost } }, stopReason: "stop" } });
+  const [provider, model] = (step.model ?? "demo/model").split("/");
+  emit({ type: "message_end", message: { role: "assistant", provider, model, content: [{ type: "text", text: step.text ?? "done" }], usage: { cost: { total: cost } }, stopReason: "stop" } });
   if (step.slow) await new Promise((r) => setTimeout(r, step.slow));
 }
 process.exit(step.exit ?? 0);

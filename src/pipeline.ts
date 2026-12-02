@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { extractJson, runChild, type ChildOptions, type ChildResult } from "./child.ts";
-import { SPEC_COMMAND_LISTS, type AgentStep, type CommandStep, type FactoryDefinition, type Outcome, type Pipeline, type Step } from "./definition.ts";
+import { SPEC_COMMAND_LISTS, type AgentStep, type CommandStep, type FactoryDefinition, type Outcome, type Pipeline, type PrStep, type Step } from "./definition.ts";
 import { changedFiles, commitAll, createWorktree, diffstat, diffText, noPushEnv, outOfScope, run } from "./git.ts";
 import type { EffectiveLimits } from "./limits.ts";
 import { slugify, type Job } from "./spec.ts";
@@ -20,6 +20,8 @@ import { workerArgs } from "./workers.ts";
 export type PipelineDeps = {
   runChild: (options: ChildOptions) => Promise<ChildResult>;
   onProgress?: (job: Job, text: string) => void;
+  /** Program used for PR steps; tests substitute a fake. */
+  ghCommand?: string;
 };
 
 export const defaultDeps: PipelineDeps = { runChild };
@@ -122,6 +124,7 @@ function resolver(ctx: Context, stepName: string) {
       case "branch": return job.result.branch;
       case "worktree": return worktree;
       case "base": return base;
+      case "prUrl": return job.result.prUrl;
     }
   };
 }
@@ -152,6 +155,10 @@ async function runAgentStep(ctx: Context, step: AgentStep): Promise<StepResult> 
   if (result.text) job.result.lastOutput = result.text;
   saveJob(job);
   if (result.stopped === "aborted") throw new AbortedError();
+  if (worker.requireModel) {
+    const wrong = result.models.filter((used) => !modelMatches(worker.requireModel!, used));
+    if (wrong.length || !result.models.length) return { outcome: "error", findings: [`Step ${step.name}: worker ${worker.name} requires ${worker.requireModel} but ran on ${result.models.join(", ") || "no model (no reply)"}. Check that the provider's extension is loaded (worker inherit.extensions or extensions:) and the model id is right.`] };
+  }
   if (result.stopped === "budget") return { outcome: "error", findings: [`Step ${step.name} stopped at the cost cap ($${job.result.costUsd.toFixed(2)} spent).`] };
   if (!result.ok) return { outcome: "error", findings: [`Step ${step.name}: the agent stopped early (${result.stopped ?? "error"}): ${result.error ?? ""}`.trim()] };
 
@@ -179,6 +186,42 @@ async function runScopeStep(ctx: Context, step: Step): Promise<StepResult> {
 }
 
 class AbortedError extends Error {}
+
+/** "provider/*" matches any model from that provider. */
+export function modelMatches(required: string, used: string): boolean {
+  return required.endsWith("/*") ? used.startsWith(required.slice(0, -1)) : used === required;
+}
+
+/**
+ * Push the job branch and open (or find) its PR. Runs in the factory process with the user's own git and gh
+ * credentials; child agents never get push access. Pushing again after a fix updates the open PR.
+ */
+async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
+  const { job } = ctx;
+  const worktree = job.result.worktree!;
+  const branch = job.result.branch!;
+  const gh = ctx.deps.ghCommand ?? "gh";
+  const render = async (template: string) => (await renderTemplate(template, resolver(ctx, step.name))).trim();
+  if (!(await changedFiles(worktree, job.result.baseCommit!)).length) return { outcome: "fail", findings: [`Step ${step.name}: nothing to open a PR for; the branch has no changes.`] };
+
+  const push = await run("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
+  if (push.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: git push to ${step.remote} failed: ${(push.stderr || push.stdout).trim().slice(-800)}`] };
+
+  const existing = await run(gh, ["pr", "view", branch, "--json", "url,state", "--jq", "select(.state==\"OPEN\") | .url"], { cwd: worktree, timeoutMs: 60_000 });
+  let url = existing.code === 0 ? existing.stdout.trim() : "";
+  if (!url) {
+    const args = ["pr", "create", "--head", branch, "--title", await render(step.title), "--body", await render(step.body)];
+    if (step.base) args.push("--base", step.base);
+    if (step.draft) args.push("--draft");
+    for (const label of step.labels) args.push("--label", label);
+    const created = await run(gh, args, { cwd: worktree, timeoutMs: 120_000 });
+    if (created.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: gh pr create failed: ${(created.stderr || created.stdout).trim().slice(-800)}`] };
+    url = created.stdout.trim().split("\n").filter(Boolean).at(-1) ?? "";
+  }
+  job.result.prUrl = url;
+  saveJob(job);
+  return { outcome: "pass", findings: [], output: url, note: url };
+}
 
 async function prepareWorktree(ctx: Context): Promise<Job | undefined> {
   const { job, definition, limits, dir } = ctx;
@@ -233,7 +276,7 @@ export async function runJob(job: Job, definition: FactoryDefinition, limits: Ef
       job.progress.totalRuns++;
       saveJob(job);
       deps.onProgress?.(job, stepName);
-      const result = step.type === "agent" ? await runAgentStep(ctx, step) : step.type === "command" ? await runCommandStep(ctx, step) : await runScopeStep(ctx, step);
+      const result = step.type === "agent" ? await runAgentStep(ctx, step) : step.type === "command" ? await runCommandStep(ctx, step) : step.type === "pr" ? await runPrStep(ctx, step) : await runScopeStep(ctx, step);
       const next = advance(job, step, result);
       if (next === "done") {
         await writeBrief(job, pipeline);
@@ -281,7 +324,7 @@ async function writeBrief(job: Job, pipeline: Pipeline): Promise<void> {
     `# ${job.spec.title}`,
     "",
     `- **Job:** ${job.id} (pipeline \`${pipeline.name}\`)`,
-    `- **Branch:** \`${job.result.branch}\` (local only, not pushed)`,
+    job.result.prUrl ? `- **PR:** ${job.result.prUrl}` : `- **Branch:** \`${job.result.branch}\` (local only, not pushed)`,
     `- **Worktree:** ${worktree}`,
     `- **Cost:** $${job.result.costUsd.toFixed(2)}`,
     "",

@@ -34,6 +34,7 @@ setup:                       # run once in each fresh worktree, before the spec'
   - pnpm install --frozen-lockfile
 spec:
   require: [goal, acceptance, verify]   # what a job must specify to be queued
+  titlePattern: "^(feat|fix|docs)(\\(.+\\))?: .+"   # titles become commit/PR titles
 limits:
   maxConcurrent: 2
   maxSteps: 12               # step runs per job, across all steps
@@ -81,10 +82,11 @@ pipelines:
 | `command` | runs shell commands in the worktree; the item `"{{spec.verify}}"` or `"{{spec.setup}}"` expands to the job's own commands | pass when all exit 0 |
 | `scope` | checks changed files against the spec's `paths` | fail on files outside them |
 | `gate` | parks the job until you run `/factory approve` or `/factory reject` | approve → pass, reject → fail |
+| `pr` | pushes the job branch and opens a PR with `gh` (`remote`, `base`, `draft`, `title`, `body`, `labels`; title/body are templates) | pass with the PR URL; reuses an open PR for the branch on later runs |
 
 Agent step options: `commit` (default true: commit the worktree afterwards), `requireChanges` (fail if the branch has no changes yet), `model` and `thinking` (override the worker's).
 
-**Prompt templates.** `prompt:` is inline text or a `.md` path under `.factory/`. Variables: `{{spec.title}}`, `{{spec.goal}}`, `{{spec.acceptance}}`, `{{spec.verify}}`, `{{spec.setup}}`, `{{spec.paths}}`, `{{findings}}`, `{{lastOutput}}`, `{{diff}}`, `{{diffstat}}`, `{{changedFiles}}`, `{{run}}`, `{{step}}`, `{{pipeline}}`, `{{job.id}}`, `{{branch}}`, `{{worktree}}`, `{{base}}`. Lists render as `- item` lines. `{{#name}}…{{/name}}` renders only when `name` is non-empty, `{{^name}}…{{/name}}` only when it is empty. Unknown variables fail validation. The factory appends its unattended rules to every agent prompt, and the verdict JSON format to `verdict` steps.
+**Prompt templates.** `prompt:` is inline text or a `.md` path under `.factory/`. Variables: `{{spec.title}}`, `{{spec.goal}}`, `{{spec.acceptance}}`, `{{spec.verify}}`, `{{spec.setup}}`, `{{spec.paths}}`, `{{findings}}`, `{{lastOutput}}`, `{{diff}}`, `{{diffstat}}`, `{{changedFiles}}`, `{{run}}`, `{{step}}`, `{{pipeline}}`, `{{job.id}}`, `{{branch}}`, `{{worktree}}`, `{{base}}`, `{{prUrl}}`. Lists render as `- item` lines. `{{#name}}…{{/name}}` renders only when `name` is non-empty, `{{^name}}…{{/name}}` only when it is empty. Unknown variables fail validation. The factory appends its unattended rules to every agent prompt, and the verdict JSON format to `verdict` steps.
 
 ### Workers
 
@@ -99,10 +101,11 @@ maxCostUsd: 3             # cap per run
 timeoutMinutes: 30
 inherit:                  # what to take from your global Pi setup
   contextFiles: true      # AGENTS.md/CLAUDE.md from the repo and agent dir (default true)
-  extensions: true        # your installed extensions (default true)
+  extensions: true        # your installed extensions (default true; keep true for extension-provided models such as claude-code)
   skills: false           # your global skills (default false)
   mcp: false              # your MCP servers (default false)
 extensions: [./extensions/demo.ts]   # extra extensions, relative to the worker directory
+requireModel: provider/*  # fail the step if the child ran on any other model (e.g. a missing provider fell back)
 ```
 
 `AGENTS.md` next to it is appended to the worker's system prompt, and `skills/` is loaded as the worker's own skills. By default workers drop your global skills and MCP servers: they are tuned for interactive work and cost tokens on every job.
@@ -113,7 +116,7 @@ extensions: [./extensions/demo.ts]   # extra extensions, relative to the worker 
 
 ## Safety rails
 
-- Children run with a `pushInsteadOf` rewrite in their environment, so any `git push` fails (fetches still work), and with `PI_FACTORY_CHILD=1`, which keeps this extension off inside them.
+- Children run with a `pushInsteadOf` rewrite in their environment, so any `git push` fails (fetches still work), and with `PI_FACTORY_CHILD=1`, which keeps this extension off inside them. Only a `pr` step, run by the factory itself with your `git`/`gh` credentials, publishes anything, and only when the trusted definition contains one.
 - Per-job and per-day cost caps from your settings; drains stop starting jobs once the day's spend hits the cap.
 - The main checkout is never touched; all work happens in `<repo>/.worktrees/factory-<slug>` on `factory/<slug>`.
 - Jobs are claimed with pid lock files, so several Pi sessions can share a queue; jobs orphaned by a dead process resume at their step on the next drain.
@@ -141,7 +144,7 @@ pi install ~/code/pi-factory
 | `/factory clean <id\|ready\|failed>` | Remove worktrees; ready jobs keep their branch |
 | `/factory init` / `check` / `trust` | Create, validate and summarize, approve the repo's `.factory/` |
 
-Agents can queue jobs with the `factory_enqueue` tool when you ask them to.
+Agents can queue jobs with the `factory_enqueue` tool when you ask them to. In a repo with its own `.factory/`, the extension also adds a short system-prompt section naming its pipelines, so the agent offers to queue well-scoped work there instead of implementing it inline (it never starts a drain on its own).
 
 ### Job spec format
 

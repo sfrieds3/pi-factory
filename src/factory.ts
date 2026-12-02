@@ -14,6 +14,7 @@ import { isTrusted } from "./trust.ts";
 
 function specProblems(spec: JobSpec, definition: FactoryDefinition): string[] {
   const problems = triage(spec, definition.specRequire);
+  if (definition.titlePattern && !definition.titlePattern.test(spec.title)) problems.push(`Title "${spec.title}" does not match spec.titlePattern ${definition.titlePattern} in factory.yaml.`);
   if (spec.pipeline && !definition.pipelines[spec.pipeline]) problems.push(`Pipeline "${spec.pipeline}" is not defined (available: ${Object.keys(definition.pipelines).join(", ")}).`);
   return problems;
 }

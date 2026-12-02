@@ -28,6 +28,7 @@ export const TEMPLATE_VARS = [
   "branch",
   "worktree",
   "base",
+  "prUrl",
 ] as const;
 export type TemplateVar = (typeof TEMPLATE_VARS)[number];
 export type TemplateValue = string | string[] | number | undefined;

@@ -59,7 +59,23 @@ export type ScopeStep = StepBase & { type: "scope" };
 /** Pauses the job until a person runs /factory approve (pass) or /factory reject (fail). */
 export type GateStep = StepBase & { type: "gate"; message: string };
 
-export type Step = AgentStep | CommandStep | ScopeStep | GateStep;
+/**
+ * Pushes the job branch and opens a pull request with `gh`. The factory runs this itself, outside any child agent,
+ * so agents still cannot push; only a step the repo's definition names (and the user trusted) publishes anything.
+ */
+export type PrStep = StepBase & {
+  type: "pr";
+  remote: string;
+  /** Base branch for the PR; defaults to the remote's default branch. */
+  base?: string;
+  draft: boolean;
+  /** Templates; the title defaults to the spec title, the body to a summary of the job. */
+  title: string;
+  body: string;
+  labels: string[];
+};
+
+export type Step = AgentStep | CommandStep | ScopeStep | GateStep | PrStep;
 
 export type Pipeline = { name: string; description?: string; start: string; steps: Record<string, Step>; order: string[] };
 
@@ -77,6 +93,11 @@ export type Worker = {
   agentsFile?: string;
   skillsDir?: string;
   extensions: string[];
+  /**
+   * The child's assistant messages must come from this provider/model (or provider/*). Pi falls back to its default
+   * model in some cases; with this set, a run on any other model is an error instead of silently "working".
+   */
+  requireModel?: string;
 };
 
 export type Limits = {
@@ -98,6 +119,8 @@ export type FactoryDefinition = {
   workers: Record<string, Worker>;
   setup: string[];
   specRequire: SpecField[];
+  /** Spec titles must match this (e.g. Conventional Commits, since titles become commit and PR titles). */
+  titlePattern?: RegExp;
   limits: Limits;
   /** Content hash of every file under root, for trust approval. */
   hash: string;
@@ -116,6 +139,23 @@ export class DefinitionError extends Error {
 const STEP_NAME = /^[a-z][a-z0-9_-]{0,47}$/;
 /** The only templating allowed in command steps: a whole list item replaced by the spec's own commands. */
 export const SPEC_COMMAND_LISTS = ["{{spec.verify}}", "{{spec.setup}}"];
+
+export const DEFAULT_PR_BODY = [
+  "{{spec.goal}}",
+  "",
+  "{{#spec.acceptance}}",
+  "## Acceptance criteria",
+  "{{spec.acceptance}}",
+  "{{/spec.acceptance}}",
+  "",
+  "## Changes",
+  "```",
+  "{{diffstat}}",
+  "```",
+  "",
+  "---",
+  "Built by pi-factory, job `{{job.id}}`, pipeline `{{pipeline}}`.",
+].join("\n");
 const RESERVED = new Set<string>(TERMINALS);
 const PIPELINE_KEYS = new Set(["description", "start", "steps"]);
 const STEP_KEYS: Record<Step["type"], Set<string>> = {
@@ -123,9 +163,10 @@ const STEP_KEYS: Record<Step["type"], Set<string>> = {
   command: new Set(["type", "on", "maxRuns", "run", "timeoutMinutes"]),
   scope: new Set(["type", "on", "maxRuns"]),
   gate: new Set(["type", "on", "maxRuns", "message"]),
+  pr: new Set(["type", "on", "maxRuns", "remote", "base", "draft", "title", "body", "labels"]),
 };
 const TOP_KEYS = new Set(["version", "defaultPipeline", "pipelines", "setup", "spec", "limits"]);
-const WORKER_KEYS = new Set(["description", "model", "thinking", "tools", "maxCostUsd", "timeoutMinutes", "inherit", "extensions"]);
+const WORKER_KEYS = new Set(["description", "model", "requireModel", "thinking", "tools", "maxCostUsd", "timeoutMinutes", "inherit", "extensions"]);
 const INHERIT_KEYS = ["skills", "contextFiles", "extensions", "mcp"] as const;
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -166,6 +207,8 @@ export function loadDefinition(repo: string): FactoryDefinition {
 }
 
 export function loadDefinitionFrom(root: string, builtin = false): FactoryDefinition {
+  // Trust is keyed by root, so resolve symlinks (e.g. macOS /var → /private/var) to one canonical path.
+  root = fs.existsSync(root) ? fs.realpathSync(root) : root;
   const problems: string[] = [];
   let raw: unknown;
   try {
@@ -189,10 +232,19 @@ export function loadDefinitionFrom(root: string, builtin = false): FactoryDefini
 
   const setup = stringList(raw.setup, "setup", problems);
   let specRequire: SpecField[] = [...SPEC_FIELDS];
+  let titlePattern: RegExp | undefined;
   if (raw.spec !== undefined) {
     if (!isObj(raw.spec)) problems.push("spec: must be a mapping.");
     else {
-      for (const key of Object.keys(raw.spec)) if (key !== "require") problems.push(`spec.${key}: unknown key (expected require).`);
+      for (const key of Object.keys(raw.spec)) if (key !== "require" && key !== "titlePattern") problems.push(`spec.${key}: unknown key (expected require, titlePattern).`);
+      if (raw.spec.titlePattern !== undefined) {
+        try {
+          if (typeof raw.spec.titlePattern !== "string") throw new Error("must be a string");
+          titlePattern = new RegExp(raw.spec.titlePattern);
+        } catch (error) {
+          problems.push(`spec.titlePattern: ${(error as Error).message}`);
+        }
+      }
       if (raw.spec.require !== undefined) {
         const list = stringList(raw.spec.require, "spec.require", problems);
         const bad = list.filter((field) => !(SPEC_FIELDS as readonly string[]).includes(field));
@@ -203,7 +255,7 @@ export function loadDefinitionFrom(root: string, builtin = false): FactoryDefini
   }
   const limits = parseLimits(raw.limits, problems);
   if (problems.length) throw new DefinitionError(root, problems);
-  return { root, builtin, defaultPipeline, pipelines, workers, setup, specRequire, limits, hash: hashDir(root) };
+  return { root, builtin, defaultPipeline, pipelines, workers, setup, specRequire, titlePattern, limits, hash: hashDir(root) };
 }
 
 function stringList(value: unknown, where: string, problems: string[]): string[] {
@@ -284,6 +336,8 @@ function loadWorkers(root: string, problems: string[]): Record<string, Worker> {
     }
     const str = (key: string) => (typeof raw[key as keyof typeof raw] === "string" && (raw as Obj)[key] !== "" ? ((raw as Obj)[key] as string).trim() : undefined);
     const thinking = str("thinking");
+    const requireModel = str("requireModel");
+    if (requireModel && !/^[^/\s]+\/[^\s]+$/.test(requireModel)) problems.push(`${where}/worker.yaml: requireModel must be provider/model or provider/*.`);
     if (thinking && !THINKING.has(thinking)) problems.push(`${where}/worker.yaml: thinking must be one of ${[...THINKING].join(", ")}.`);
     const extensions = stringList(raw.extensions, `${where}/worker.yaml: extensions`, problems).map((entry) => path.resolve(workerDir, entry));
     for (const extension of extensions) if (!fs.existsSync(extension)) problems.push(`${where}/worker.yaml: extension ${extension} does not exist.`);
@@ -304,6 +358,7 @@ function loadWorkers(root: string, problems: string[]): Record<string, Worker> {
       agentsFile: fs.existsSync(agentsFile) ? agentsFile : undefined,
       skillsDir: fs.existsSync(skillsDir) && fs.statSync(skillsDir).isDirectory() ? skillsDir : undefined,
       extensions,
+      requireModel,
     };
   }
   return workers;
@@ -367,8 +422,8 @@ function parseStep(root: string, name: string, value: unknown, nextName: string 
     return undefined;
   }
   const type = value.type;
-  if (type !== "agent" && type !== "command" && type !== "scope" && type !== "gate") {
-    problems.push(`${where}.type: must be agent, command, scope, or gate.`);
+  if (type !== "agent" && type !== "command" && type !== "scope" && type !== "gate" && type !== "pr") {
+    problems.push(`${where}.type: must be agent, command, scope, gate, or pr.`);
     return undefined;
   }
   for (const key of Object.keys(value)) if (!STEP_KEYS[type].has(key)) problems.push(`${where}.${key}: not valid for a ${type} step (expected ${[...STEP_KEYS[type]].join(", ")}).`);
@@ -385,6 +440,25 @@ function parseStep(root: string, name: string, value: unknown, nextName: string 
   const base = { name, on, maxRuns };
   if (type === "scope") return { ...base, type };
   if (type === "gate") return { ...base, type, message: typeof value.message === "string" ? value.message : `Approve step "${name}" to continue.` };
+  if (type === "pr") {
+    const text = (key: string, fallback: string) => {
+      if (value[key] === undefined) return fallback;
+      if (typeof value[key] !== "string" || !(value[key] as string).trim()) {
+        problems.push(`${where}.${key}: must be a non-empty string.`);
+        return fallback;
+      }
+      return value[key] as string;
+    };
+    const title = text("title", "{{spec.title}}");
+    const body = text("body", DEFAULT_PR_BODY);
+    for (const [key, template] of [["title", title], ["body", body]] as const) for (const problem of checkTemplate(template)) problems.push(`${where}.${key}: ${problem}`);
+    if (value.draft !== undefined && typeof value.draft !== "boolean") problems.push(`${where}.draft: must be true or false.`);
+    const remote = text("remote", "origin");
+    if (!/^[A-Za-z0-9._-]+$/.test(remote)) problems.push(`${where}.remote: must be a git remote name.`);
+    const prBase = value.base === undefined ? undefined : text("base", "main");
+    if (prBase && !/^[A-Za-z0-9._/-]+$/.test(prBase)) problems.push(`${where}.base: must be a branch name.`);
+    return { ...base, maxRuns: positiveNumber(value.maxRuns, `${where}.maxRuns`, problems, true) ?? 1, type, remote, base: prBase, draft: value.draft === true, title, body, labels: stringList(value.labels, `${where}.labels`, problems) };
+  }
   if (type === "command") {
     const run = stringList(value.run, `${where}.run`, problems);
     if (!run.length) problems.push(`${where}.run: list at least one command.`);
@@ -427,13 +501,13 @@ export function describeDefinition(definition: FactoryDefinition): string {
     for (const stepName of pipeline.order) {
       const step = pipeline.steps[stepName];
       if (!step) continue;
-      const what = step.type === "agent" ? `agent ${step.worker}${step.outcome === "verdict" ? " (verdict)" : ""}` : step.type === "command" ? `command ×${step.run.length}` : step.type;
+      const what = step.type === "agent" ? `agent ${step.worker}${step.outcome === "verdict" ? " (verdict)" : ""}` : step.type === "command" ? `command ×${step.run.length}` : step.type === "pr" ? `pr → ${step.remote}${step.base ? `/${step.base}` : ""}${step.draft ? " (draft)" : ""}` : step.type;
       lines.push(`  ${stepName === pipeline.start ? "▶" : " "} ${stepName}: ${what}  pass→${step.on.pass} fail→${step.on.fail} error→${step.on.error}  max ${step.maxRuns}`);
     }
   }
   lines.push("", "workers:");
   for (const worker of Object.values(definition.workers)) {
-    const parts = [worker.model ?? "default model", worker.tools ? `tools ${worker.tools.join(",")}` : "default tools", worker.agentsFile ? "AGENTS.md" : "", worker.skillsDir ? "skills/" : ""].filter(Boolean);
+    const parts = [worker.model ?? "default model", worker.requireModel ? `requires ${worker.requireModel}` : "", worker.tools ? `tools ${worker.tools.join(",")}` : "default tools", worker.agentsFile ? "AGENTS.md" : "", worker.skillsDir ? "skills/" : ""].filter(Boolean);
     lines.push(`  ${worker.name}: ${parts.join(", ")}`);
   }
   return lines.join("\n");

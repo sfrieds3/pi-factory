@@ -21,8 +21,9 @@ function harness({ editorText } = {}) {
   const tools = [];
   const commands = new Map();
   const notifications = [];
+  const handlers = new Map();
   const pi = {
-    on() {},
+    on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
     registerTool(definition) { tools.push(definition); },
     registerCommand(name, definition) { commands.set(name, definition); },
     sendMessage() {},
@@ -39,7 +40,8 @@ function harness({ editorText } = {}) {
     },
   };
   extension.default(pi);
-  return { repo, tools, commands, notifications, ctx };
+  const emit = async (name, event) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); return event; };
+  return { repo, tools, commands, notifications, ctx, emit };
 }
 
 test("registers /factory and the factory_enqueue tool", () => {
@@ -89,4 +91,16 @@ test("/factory check describes the built-in default and /factory init creates .f
 test("completions list subcommands", () => {
   const h = harness();
   assert.deepEqual(h.commands.get("factory").getArgumentCompletions("dr").map((item) => item.value), ["drain"]);
+});
+
+test("the prompt hint appears only when the repo has its own .factory/", async () => {
+  const h = harness();
+  const prompt = () => h.emit("before_agent_start", { systemPromptOptions: { sections: {} } });
+  assert.equal((await prompt()).systemPromptOptions.sections.pi_factory, undefined);
+  await h.commands.get("factory").handler("init", h.ctx);
+  await h.emit("session_start", {});
+  const hint = (await prompt()).systemPromptOptions.sections.pi_factory;
+  assert.match(hint, /pi-factory definition at .*\.factory/);
+  assert.match(hint, /factory_enqueue/);
+  assert.match(hint, /default \(Build, check scope/);
 });

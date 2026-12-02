@@ -1,0 +1,8 @@
+{
+  "tracker": {
+    "provider": "github",
+    "repo": "sfrieds3/pi-factory",
+    "mode": "auto-on-tag",
+    "tag": "issue"
+  }
+}

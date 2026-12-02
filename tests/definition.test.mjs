@@ -150,6 +150,14 @@ test("a repo .factory/ drives the pipeline, its workers, setup, and spec rules; 
   assert.equal(isTrusted(loadDefinition(s.repo)), false, "any edit invalidates trust");
 });
 
+test("trust survives a symlinked path to the repo", async () => {
+  const s = sandbox({}, { factory: CUSTOM });
+  const link = path.join(s.dir, "demo-link");
+  fs.symlinkSync(s.repo, link);
+  trust(loadDefinition(link));
+  assert.equal(isTrusted(loadDefinition(s.repo)), true);
+});
+
 test("/factory init copies the default into the repo", async () => {
   const s = sandbox();
   const dir = await initFactoryDir(s.repo);

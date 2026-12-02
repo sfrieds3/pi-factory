@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { DefinitionError, describeDefinition, loadDefinition } from "../src/definition.ts";
+import { DefinitionError, describeDefinition, loadDefinition, repoFactoryDir } from "../src/definition.ts";
 import { approve, cancel, clean, drain, enqueue, initFactoryDir, retry, updateSpec } from "../src/factory.ts";
 import { effectiveLimits } from "../src/limits.ts";
 import { isTrusted, trust } from "../src/trust.ts";
@@ -24,7 +24,7 @@ const STATUS_ORDER: JobStatus[] = ["running", "waiting", "queued", "needs-spec",
 
 function line(job: Job): string {
   const cost = job.result.costUsd ? ` $${job.result.costUsd.toFixed(2)}` : "";
-  const branch = job.result.branch && job.status === "ready" ? ` → ${job.result.branch}` : "";
+  const branch = job.result.prUrl ? ` → ${job.result.prUrl}` : job.result.branch && job.status === "ready" ? ` → ${job.result.branch}` : "";
   const where = job.status === "running" || job.status === "waiting" ? ` @${job.progress.step}` : "";
   return `${job.status.padEnd(10)} ${job.id}  ${job.spec.title} [${job.progress.pipeline}${where}]${cost}${branch}`;
 }
@@ -39,6 +39,7 @@ export function formatJob(job: Job): string {
   if (job.progress.waitingMessage) lines.push(`waiting: ${job.progress.waitingMessage} — /factory approve ${job.id} or /factory reject ${job.id} <why>`);
   if (job.source.type === "tdo") lines.push(`source: tdo ${job.source.ref}`);
   if (job.result.branch) lines.push(`branch: ${job.result.branch}`);
+  if (job.result.prUrl) lines.push(`pr: ${job.result.prUrl}`);
   if (job.result.worktree) lines.push(`worktree: ${job.result.worktree}`);
   const runs = Object.entries(job.progress.stepRuns).map(([step, count]) => `${step}×${count}`).join(" ");
   lines.push(`step runs: ${runs || "none"}, cost: $${job.result.costUsd.toFixed(2)}`);
@@ -90,7 +91,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
 
   function report(job: Job): void {
     const verdict = job.status === "ready" ? (job.result.findings?.length ? "ready (needs a manual look)" : "ready") : job.status === "waiting" ? `waiting for you at ${job.progress.step}: ${job.progress.waitingMessage} (/factory approve|reject ${job.id})` : job.status;
-    const text = [`Factory job ${verdict}: ${job.spec.title}`, `id: ${job.id}`, ...(job.result.branch && job.status === "ready" ? [`branch: ${job.result.branch} (local, not pushed)`] : []), ...(job.result.briefPath ? [`brief: ${job.result.briefPath}`] : []), ...(job.result.failure ? [`why: ${job.result.failure.split("\n")[0]}`] : []), `cost: $${job.result.costUsd.toFixed(2)}`].join("\n");
+    const text = [`Factory job ${verdict}: ${job.spec.title}`, `id: ${job.id}`, ...(job.result.prUrl ? [`pr: ${job.result.prUrl}`] : job.result.branch && job.status === "ready" ? [`branch: ${job.result.branch} (local, not pushed)`] : []), ...(job.result.briefPath ? [`brief: ${job.result.briefPath}`] : []), ...(job.result.failure ? [`why: ${job.result.failure.split("\n")[0]}`] : []), `cost: $${job.result.costUsd.toFixed(2)}`].join("\n");
     // Displayed, but not a turn trigger: the person decides what to do with the result.
     pi.sendMessage({ customType: MESSAGE_TYPE, content: text, display: true, details: { jobId: job.id, status: job.status } }, { triggerTurn: false });
   }
@@ -301,7 +302,7 @@ export default function factoryExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "factory_enqueue",
     label: "Factory enqueue",
-    description: "Queue a well-specified coding job for the local factory. The factory later builds it unattended in its own git worktree with a child Pi agent, runs the verify commands, reviews the diff against the acceptance criteria, and leaves a local branch for the user. Jobs missing a concrete goal, acceptance criteria, or verify commands are saved as needs-spec instead of queued.",
+    description: "Queue a well-specified coding job for the local factory. The factory later runs it unattended through the repo's pipeline (.factory/factory.yaml, or the built-in build/verify/review pipeline) in its own git worktree with child Pi agents, and leaves a branch or PR for the user. Specs missing what the repo requires (by default a goal, acceptance criteria, and verify commands) are saved as needs-spec instead of queued.",
     promptSnippet: "Queue a concrete, verifiable coding job for the unattended local factory (/factory).",
     promptGuidelines: [
       "Use factory_enqueue only when the user asks to queue, park for the factory, or batch work for unattended building; it does not build anything immediately.",
@@ -310,10 +311,10 @@ export default function factoryExtension(pi: ExtensionAPI) {
     ],
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     parameters: Type.Object({
-      title: Type.String({ description: "Short imperative title." }),
+      title: Type.String({ description: "Short imperative title; becomes the commit/PR title, so follow the repo's spec.titlePattern if it has one." }),
       goal: Type.String({ description: "What to change and why, with the relevant files and context. Self-contained." }),
       acceptance: Type.Array(Type.String(), { description: "Checkable statements that must be true when done." }),
-      verify: Type.Array(Type.String(), { description: "Shell commands run in the worktree; all must exit 0." }),
+      verify: Type.Optional(Type.Array(Type.String(), { description: "Shell commands run in the worktree; all must exit 0. Required unless the repo's spec rules say otherwise." })),
       setup: Type.Optional(Type.Array(Type.String(), { description: "Commands run once in a fresh worktree, e.g. installing dependencies." })),
       paths: Type.Optional(Type.Array(Type.String(), { description: "Repo-relative paths the change must stay inside." })),
       base: Type.Optional(Type.String({ description: "Git ref to branch from; defaults to origin's default branch." })),
@@ -330,7 +331,35 @@ export default function factoryExtension(pi: ExtensionAPI) {
     },
   });
 
+  // When this repo has its own .factory/, tell the main agent so it routes suitable work through the factory
+  // instead of doing it inline. Cached per cwd; the check is a stat, so it stays cheap on every turn.
+  const factoryHint = new Map<string, string | undefined>();
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!factoryHint.has(ctx.cwd)) {
+      let hint: string | undefined;
+      try {
+        const repo = await mainCheckout(ctx.cwd);
+        const dir = repoFactoryDir(repo);
+        if (dir) {
+          const definition = loadDefinition(repo);
+          const pipelines = Object.values(definition.pipelines).map((pipeline) => `${pipeline.name}${pipeline.description ? ` (${pipeline.description})` : ""}`).join("; ");
+          hint = [
+            `This repo has a pi-factory definition at ${dir}. Pipelines: ${pipelines}.`,
+            "When the user asks for a well-scoped change, fix, or backlog item to be built (especially \"have the factory do it\", \"queue it\", or a batch of tdo items), offer to queue it with factory_enqueue instead of implementing it inline: write a self-contained spec with a goal, checkable acceptance criteria, and verify commands, following the repo's spec rules.",
+            "Implement directly when the user wants it done now in this session, or the work is exploratory, tiny, or needs back-and-forth. Never start /factory drain unless asked; tell the user the job id and that /factory drain builds it.",
+          ].join("\n");
+        }
+      } catch {
+        // not a git repo, or an invalid definition: /factory check reports that
+      }
+      factoryHint.set(ctx.cwd, hint);
+    }
+    const hint = factoryHint.get(ctx.cwd);
+    if (hint) event.systemPromptOptions.sections.pi_factory = hint;
+  });
+
   pi.on("session_start", async (_event, ctx) => {
+    factoryHint.clear();
     if (!ctx.hasUI) return;
     try {
       const repo = await mainCheckout(ctx.cwd);
