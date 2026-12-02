@@ -1,6 +1,6 @@
 {
   "name": "pi-factory",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "A local AI factory for Pi: queue well-specified jobs and run them through YAML-defined pipelines of child Pi workers in git worktrees, handing back reviewed branches.",
   "type": "module",
