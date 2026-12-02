@@ -4,7 +4,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { FAIL, PASS, sandbox } from "./helpers.mjs";
 
-const { enqueue, authorizeDrain, drain, retry, clean, approve, cancel } = await import("../src/factory.ts");
+const { enqueue, authorizeDrain, drain, retry, clean, approve, cancel, updateSpec } = await import("../src/factory.ts");
 const { DEFAULT_LIMITS } = await import("../src/limits.ts");
 const store = await import("../src/store.ts");
 const { normalizeSpec } = await import("../src/spec.ts");
@@ -105,8 +105,11 @@ test("vague specs are parked as needs-spec and never drained", async () => {
 test("a drain never runs jobs queued or requeued after its authorization", async () => {
   const s = sandbox({ build: Array.from({ length: 3 }, () => ({ write: { "greet.txt": "hello\n" } })), review: Array.from({ length: 3 }, () => ({ text: PASS })) });
   const first = await enqueue(s.repo, spec());
-  const markers = (title) => spec({ title, setup: ["touch setup-ran"], verify: ["test -e setup-ran && grep -q hello greet.txt && touch verify-ran"] });
+  // Independent markers so either command running early is observable on its own.
+  const markers = (title) => spec({ title, setup: ["touch setup-ran"], verify: ["grep -q hello greet.txt && touch verify-ran"] });
   const requeued = await enqueue(s.repo, markers("Requeued job"));
+  // Queued before authorization with harmless commands, then edited in place while the drain runs.
+  const edited = await enqueue(s.repo, spec({ title: "Edited job" }));
   const authorized = authorizeDrain(s.repo);
   const { promise: paused, resolve: pause } = Promise.withResolvers();
   const { promise: resume, resolve } = Promise.withResolvers();
@@ -116,17 +119,18 @@ test("a drain never runs jobs queued or requeued after its authorization", async
   try {
     late = await enqueue(s.repo, markers("Late job"));
     retry(cancel(requeued));
+    assert.equal((await updateSpec(store.loadJob(edited.id), markers("Edited job"))).status, "queued");
   } finally {
     resolve();
   }
   assert.deepEqual((await running).finished.map((job) => job.id), [first.id]);
-  for (const job of [requeued, late]) {
+  for (const job of [requeued, late, edited]) {
     assert.equal(store.loadJob(job.id).status, "queued");
     assert.equal(store.loadJob(job.id).result.worktree, undefined);
     assert.equal(fs.existsSync(store.runsDir(job.id)), false);
   }
   const second = await go(s);
-  assert.deepEqual(second.finished.map((job) => job.id).sort(), [requeued.id, late.id].sort());
+  assert.deepEqual(second.finished.map((job) => job.id).sort(), [requeued.id, late.id, edited.id].sort());
   for (const job of second.finished) {
     assert.equal(job.status, "ready", job.result.failure);
     for (const marker of ["setup-ran", "verify-ran"]) assert.ok(fs.existsSync(path.join(job.result.worktree, marker)));

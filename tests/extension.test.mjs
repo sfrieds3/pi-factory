@@ -12,7 +12,7 @@ const { createJiti } = requireFromPi("jiti");
 const extension = await createJiti(import.meta.url).import("../extensions/factory.ts");
 delete process.env.PI_FACTORY_CHILD;
 
-function harness({ edits = [], choices = [], complete, backlog } = {}) {
+function harness({ edits = [], choices = [], complete, backlog, consent = [] } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-ext-")));
   process.env.PI_FACTORY_DIR = path.join(dir, "state");
   process.env.PI_AGENT_DIR = path.join(dir, "agent");
@@ -38,6 +38,8 @@ function harness({ edits = [], choices = [], complete, backlog } = {}) {
   const notifications = [];
   const handlers = new Map();
   const reviews = [];
+  const confirms = [];
+  const modelCalls = [];
   const jobs = () => listJobs({ repo });
   const pi = {
     on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
@@ -54,13 +56,15 @@ function harness({ edits = [], choices = [], complete, backlog } = {}) {
   const ctx = {
     cwd: repo,
     hasUI: true,
-    ...(complete ? { model: {}, modelRegistry: { streamSimple(_model, context, options) { return { async result() {
-      assert.equal(context.tools, undefined);
-      assert.equal(options.cacheRetention, "none");
-      assert.match(context.systemPrompt, /observable acceptance/);
-      const output = await complete(JSON.parse(context.messages[0].content));
-      return { stopReason: "stop", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }] };
-    } }; } } } : {}),
+    // Request properties are recorded here and asserted after the command returns, outside completeSpec's error handling.
+    ...(complete ? { model: { provider: "demo", id: "demo-model" }, modelRegistry: { streamSimple(_model, context, options) {
+      const input = JSON.parse(context.messages[0].content);
+      modelCalls.push({ context, options, input });
+      return { async result() {
+        const output = await complete(input);
+        return { stopReason: "stop", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }] };
+      } };
+    } } } : {}),
     ui: {
       notify(message, level) { notifications.push({ message, level }); },
       setStatus() {},
@@ -68,7 +72,12 @@ function harness({ edits = [], choices = [], complete, backlog } = {}) {
         const edit = edits.shift();
         return typeof edit === "function" ? edit(prefill) : edit;
       },
-      async confirm() { return true; },
+      async confirm(title, message) {
+        confirms.push({ title, message });
+        if (title !== "Use model completion?") return true;
+        const answer = consent.shift();
+        return typeof answer === "function" ? answer(message) : answer ?? true;
+      },
       async select(text, options) {
         reviews.push({ text, options });
         const choice = choices.shift();
@@ -78,7 +87,17 @@ function harness({ edits = [], choices = [], complete, backlog } = {}) {
   };
   extension.default(pi);
   const emit = async (name, event) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); return event; };
-  return { repo, tools, commands, notifications, ctx, emit, reviews, jobs, git, commit, write, manifest, requireTitlePattern, run: (args) => commands.get("factory").handler(args, ctx) };
+  /** Every model request must be tool-free and uncached; returns the recorded requests. */
+  const requests = (count) => {
+    assert.equal(modelCalls.length, count, `expected ${count} model request(s)`);
+    for (const { context, options } of modelCalls) {
+      assert.equal(context.tools, undefined);
+      assert.equal(options.cacheRetention, "none");
+      assert.match(context.systemPrompt, /observable acceptance/);
+    }
+    return modelCalls.map((call) => call.input);
+  };
+  return { repo, tools, commands, notifications, ctx, emit, reviews, confirms, requests, jobs, git, commit, write, manifest, requireTitlePattern, run: (args) => commands.get("factory").handler(args, ctx) };
 }
 
 const APPROVE = "Approve and queue";
@@ -107,9 +126,10 @@ test("does nothing inside a factory child", () => {
 });
 
 test("/factory add reviews a complete editor spec before queueing; it does not execute", async () => {
-  const h = harness({ edits: [READY.replace("---", "setup: touch setup-ran\n---").replace("grep -q hello greet.txt", "test -e setup-ran && touch verify-ran")], choices: [({ text, jobs }) => {
+  // Independent markers: either command running on its own during review is observable.
+  const h = harness({ edits: [READY.replace("---", "setup: touch setup-ran\n---").replace("grep -q hello greet.txt", "touch verify-ran")], choices: [({ text, jobs }) => {
     assert.deepEqual(jobs(), []);
-    assert.match(text, /verify: test -e setup-ran && touch verify-ran\nsetup: touch setup-ran[\s\S]*greet.txt contains hello/);
+    assert.match(text, /verify: touch verify-ran\nsetup: touch setup-ran[\s\S]*greet.txt contains hello/);
     return APPROVE;
   }], complete: () => assert.fail("a complete spec does not use the model") });
   const command = h.commands.get("factory");
@@ -118,7 +138,9 @@ test("/factory add reviews a complete editor spec before queueing; it does not e
   await command.handler("list", h.ctx);
   assert.match(h.notifications.at(-1).message, /queued\s+\S+\s+Add greeting/);
   assert.equal(h.jobs()[0].result.baseCommit, h.git("rev-parse", "HEAD"));
-  for (const file of ["setup-ran", "verify-ran", ".worktrees"]) assert.ok(!fs.existsSync(path.join(h.repo, file)));
+  for (const file of ["setup-ran", "verify-ran", ".worktrees"]) assert.ok(!fs.existsSync(path.join(h.repo, file)), file);
+  h.requests(0);
+  assert.deepEqual(h.confirms, [], "a complete spec does not ask to use the model");
 });
 
 test("tdo import completes against the selected base, preserves provenance and allows edits", async () => {
@@ -136,8 +158,6 @@ test("tdo import completes against the selected base, preserves provenance and a
       assert.deepEqual(input.repair, ["title", "acceptance", "verify"]);
       assert.deepEqual(input.allowedChecks, ["pnpm test:greeting"]);
       assert.match(input.evidence["tests/greet.test.mjs"], /base test context/);
-      assert.match(input.source.imported, /Keep existing greetings unchanged/);
-      assert.equal(input.draft.maxCostUsd, 2);
       return completion();
     },
   });
@@ -161,6 +181,15 @@ test("tdo import completes against the selected base, preserves provenance and a
   assert.deepEqual(job.spec, { ...job.review.original, title: "feat: Add greeting", acceptance: ["greet.txt contains hello on its first line"], verify: ["pnpm test:greeting"] });
   assert.match(h.reviews.at(-1).text, /Assumptions:\n- Use hello as the greeting text/);
   assert.match(h.reviews.at(-1).text, /setup: touch demo-setup/);
+  const [input] = h.requests(1);
+  // Only the requested work and approved bounded evidence go to the provider.
+  assert.deepEqual(Object.keys(input.draft).sort(), ["acceptance", "goal", "title", "verify"]);
+  assert.equal(input.source, undefined);
+  assert.equal(input.baseCommit, undefined);
+  assert.doesNotMatch(JSON.stringify(input), /demo-setup|demo-base|careful|maxCostUsd/);
+  assert.deepEqual(Object.keys(input.evidence), ["tests/greet.test.mjs"]);
+  assert.equal(h.confirms.filter((item) => item.title === "Use model completion?").length, 1);
+  assert.match(h.confirms[0].message, /demo\/demo-model[\s\S]*active model provider[\s\S]*tdo item's body[\s\S]*tests\/greet\.test\.mjs[\s\S]*does not send setup commands/);
 });
 
 test("declining completion saves the original; /factory edit can recover it", async () => {
@@ -184,13 +213,13 @@ for (const [name, edits, choices] of [
   assert.equal(h.notifications.at(-1).message, "Cancelled.");
 });
 
-for (const [name, complete, blocker] of [
-  ["no active model", undefined, /unavailable/],
-  ["malformed output", () => "not json", /invalid output/],
-  ["unauthorized field", () => ({ ...completion(), base: "elsewhere" }), /invalid output/],
-  ["invented check", () => completion({ verify: ["pnpm test:invented"] }), /not found on this base/],
-  ["no-op check", () => completion({ verify: ["true"] }), /not found on this base/],
-  ["missing information", () => completion({ missing: ["Which file should change?"] }), /Which file should change/],
+for (const [name, complete, blocker, calls] of [
+  ["no active model", undefined, /unavailable/, 0],
+  ["malformed output", () => "not json", /invalid output/, 1],
+  ["unauthorized field", () => ({ ...completion(), base: "elsewhere" }), /invalid output/, 1],
+  ["invented check", () => completion({ verify: ["pnpm test:invented"] }), /not found on this base/, 1],
+  ["no-op check", () => completion({ verify: ["true"] }), /not found on this base/, 1],
+  ["missing information", () => completion({ missing: ["Which file should change?"] }), /Which file should change/, 1],
 ]) test(`${name} permits saving but not approval`, async () => {
   const h = harness({ edits: ["title: Add greeting"], choices: [SAVE], complete });
   await h.run("add");
@@ -198,6 +227,51 @@ for (const [name, complete, blocker] of [
   assert.match(h.reviews[0].text, blocker);
   assert.equal(h.jobs()[0].status, "needs-spec");
   assert.equal(h.jobs()[0].result.baseCommit, undefined);
+  h.requests(calls);
+});
+
+test("declining model use sends nothing and continues with manual review", async () => {
+  const h = harness({ edits: ["title: Add greeting", READY], choices: [EDIT, APPROVE], consent: [false], complete: () => assert.fail("declined consent must not reach the model") });
+  await h.run("add");
+  h.requests(0);
+  assert.match(h.reviews[0].text, /Model completion was not used/);
+  assert.ok(!h.reviews[0].options.includes(APPROVE));
+  assert.equal(h.jobs()[0].status, "queued");
+});
+
+test("open questions stay blocking across unrelated edits until a fresh review or explicit resolution", async () => {
+  const outputs = [completion({ missing: ["Which file should change?"] }), completion({ missing: ["Which file should change?"] }), completion({ missing: [] })];
+  const h = harness({
+    edits: ["title: Add greeting", (text) => text.replace("verify: pnpm test:greeting", "verify: pnpm test:greeting\nverify: grep -q hello greet.txt"), (text) => text.replace(GOAL, `${GOAL} Change greet.txt only.`)],
+    choices: [EDIT, EDIT, APPROVE],
+    consent: [true, true, true],
+    complete: () => outputs.shift(),
+  });
+  await h.run("add");
+  const [, recheck, fresh] = h.requests(3);
+  // Unrelated edit: the question is re-sent and the model still lists it, so approval stays unavailable.
+  assert.deepEqual(recheck.openQuestions, ["Which file should change?"]);
+  assert.deepEqual(recheck.repair, []);
+  assert.ok(!h.reviews[1].options.includes(APPROVE));
+  assert.match(h.reviews[1].text, /Which file should change/);
+  // A fresh review confirms the answer, and only then can the spec be approved.
+  assert.deepEqual(fresh.openQuestions, ["Which file should change?"]);
+  assert.ok(h.reviews[2].options.includes(APPROVE));
+  assert.equal(h.jobs()[0].status, "queued");
+});
+
+test("declining a re-check keeps open questions blocking; marking them resolved records the decision", async () => {
+  const h = harness({
+    edits: ["title: Add greeting", (text) => text.replace("verify: pnpm test:greeting", "verify: grep -q hello greet.txt")],
+    choices: [EDIT, (review) => { assert.ok(!review.options.includes(APPROVE)); assert.match(review.text, /Which file should change/); return "Mark open questions resolved"; }, APPROVE],
+    consent: [true, false],
+    complete: () => completion({ missing: ["Which file should change?"] }),
+  });
+  await h.run("add");
+  h.requests(1);
+  const [job] = h.jobs();
+  assert.equal(job.status, "queued");
+  assert.match(job.review.assumptions.join("\n"), /Resolved by the requester: Which file should change/);
 });
 
 test("a failed completion can be repaired manually; final edits are validated", async () => {
@@ -285,4 +359,58 @@ test("the prompt hint appears only when the repo has its own .factory/", async (
   assert.match(hint, /pi-factory definition at .*\.factory/);
   assert.match(hint, /factory_enqueue/);
   assert.match(hint, /default \(Build, check scope/);
+});
+
+test("the TUI review is a bounded, scrollable pane whose actions stay visible", async () => {
+  const h = harness({ edits: [READY], choices: [] });
+  let pane;
+  h.ctx.mode = "tui";
+  h.ctx.ui.custom = async (factory, options) => {
+    assert.equal(options.blocked.kind, "question");
+    assert.equal(options.overlay, true, "fullscreen clips custom components rendered inside the editor dock");
+    const keys = { up: "U", down: "D", pageUp: "PU", pageDown: "PD", confirm: "C", cancel: "X" };
+    const keybindings = { matches: (data, id) => keys[id.split(".").at(-1)] === data };
+    return new Promise((resolve) => {
+      pane = factory({ terminal: { rows: 20 }, requestRender() {} }, { fg: (_color, text) => text }, keybindings, resolve);
+      const actions = [EDIT, APPROVE, SAVE, "Discard"];
+      const first = pane.render(60);
+      assert.ok(first.length <= 17, `pane height ${first.length}`);
+      assert.deepEqual(first.slice(-actions.length).map((line) => line.trim().replace(/^> /, "")), actions);
+      assert.match(first.join("\n"), /lines 1-\d+ of \d+/);
+      pane.handleInput("PD");
+      const scrolled = pane.render(60);
+      assert.notDeepEqual(scrolled.slice(0, 3), first.slice(0, 3));
+      assert.deepEqual(scrolled.slice(-actions.length), first.slice(-actions.length));
+      for (let i = 0; i < 50; i++) pane.handleMouse({ type: "wheel", wheelDelta: 3 });
+      assert.match(pane.render(60).join("\n"), /Unresolved|Assumptions/);
+      pane.handleInput("D");
+      pane.handleInput("C");
+    });
+  };
+  h.ctx.ui.notify = (message) => h.notifications.push({ message });
+  // A long goal forces scrolling.
+  h.ctx.ui.editor = async () => READY.replace(GOAL, Array.from({ length: 40 }, (_, i) => `${GOAL} Detail ${i}.`).join("\n"));
+  await h.run("add");
+  assert.ok(pane);
+  assert.match(h.notifications.at(-1).message, /^Queued /);
+});
+
+test("TUI consent stays visible and Enter defaults to no model request", async () => {
+  const h = harness({ edits: [READY.replace(/^verify:.*\n/m, "")], complete: () => assert.fail("manual choice must not call the model") });
+  h.ctx.mode = "tui";
+  const dialogs = [];
+  h.ctx.ui.custom = (factory, options) => new Promise((resolve) => {
+    dialogs.push(options.blocked.kind);
+    assert.equal(options.overlay, true);
+    const pane = factory({ terminal: { rows: 10 }, requestRender() {} }, { fg: (_color, text) => text }, { matches: (data, id) => id === data }, resolve);
+    if (options.blocked.kind === "permission") {
+      assert.deepEqual(pane.render(60).slice(-2), ["> Continue manually", "  Use model completion"]);
+      pane.handleInput("tui.select.confirm");
+    } else {
+      pane.handleInput("tui.select.cancel");
+    }
+  });
+  await h.run("add");
+  assert.deepEqual(dialogs, ["permission", "question"]);
+  h.requests(0);
 });

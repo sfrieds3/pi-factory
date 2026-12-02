@@ -72,10 +72,24 @@ test("triage rejects supplied placeholders even when the fields are optional", (
   const spec = normalizeSpec({ title: "demo", goal: "Make everything work correctly.", acceptance: ["Works as expected", "TBD"], verify: ["echo done"] });
   assert.deepEqual(triage(normalizeSpec({ title: "demo" }), []), []);
   assert.match(triage(spec, []).join("\n"), /Goal is too vague[\s\S]*Acceptance criteria are too vague[\s\S]*no-op/);
-  for (const command of ["true", ":", "exit 0", "npm test || true", "true || npm test", "npm test || echo failed", "npm test; exit 0", "echo done && true", "node --version", "sh -c 'true'"]) {
+  for (const command of ["true", ":", "exit 0", "npm test || true", "true || npm test", "npm test || echo failed", "npm test; exit 0", "echo done && true", "node --version", "sh -c 'true'", "npm test || exit 0", "exit 0; npm test", "npm test\n:", "npm test && false || true"]) {
     assert.match(triage({ ...parseSpecText(TEXT), verify: [command] }).join("\n"), /no-op/, command);
   }
   assert.deepEqual(triage({ ...parseSpecText(TEXT), verify: ["grep -q hello greet.txt && echo passed"] }), []);
+});
+
+test("triage accepts harmless setup or cleanup that leaves the check's status intact", () => {
+  for (const command of [
+    "test ! -d coverage || rm -r coverage || true; pnpm test",
+    ": > demo.log && pnpm test",
+    "rm -r coverage || true && pnpm test",
+    "true || ignored && pnpm test",
+    "pnpm test && exit 0",
+    "pnpm test # || true",
+    "echo 'a || true' | grep -q a",
+  ]) {
+    assert.deepEqual(triage({ ...parseSpecText(TEXT), verify: [command] }), [], command);
+  }
 });
 
 test("command steps expand the spec's verify and setup lists", () => {

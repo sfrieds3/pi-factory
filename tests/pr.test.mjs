@@ -107,3 +107,37 @@ test("spec.titlePattern rejects titles that would make bad commit and PR titles"
   assert.equal(job.status, "needs-spec");
   assert.match(job.problems.join("\n"), /does not match spec\.titlePattern/);
 });
+
+test("this repo's draft-pr pipeline rejects an out-of-scope repair before pushing or opening a PR", async () => {
+  // The repository's own .factory/ definition, with local stand-ins for pi, gh, git push, and pnpm.
+  const root = fileURLToPath(new URL("../.factory/", import.meta.url));
+  const files = Object.fromEntries(fs.readdirSync(root, { recursive: true }).filter((rel) => fs.statSync(path.join(root, rel)).isFile()).map((rel) => [rel, fs.readFileSync(path.join(root, rel), "utf8")]));
+  // plan, build and fix all run as the fake's default role, in that order.
+  const s = sandbox({ build: [{}, { write: { "greet.txt": "nope\n" } }, { write: { "greet.txt": "hello\n", "README.md": "changed by the repair\n" } }] }, { factory: files });
+  const bin = path.join(s.dir, "bin");
+  const pnpmLog = path.join(s.dir, "pnpm.log");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "pnpm"), `#!/bin/sh\necho "$*" >> '${pnpmLog}'\nexit 0\n`, { mode: 0o755 });
+  const ghLog = path.join(s.dir, "gh.log");
+  process.env.FAKE_GH_LOG = ghLog;
+  const definition = loadDefinition(s.repo);
+  assert.equal(definition.defaultPipeline, "draft-pr");
+  trust(definition);
+  const pushes = [];
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}:${savedPath}`;
+  let done;
+  try {
+    await enqueue(s.repo, { ...spec("feat(greet): add greeting"), paths: ["greet.txt"] });
+    [done] = (await drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, ghCommand: FAKE_GH, runPrGit: async (...args) => { pushes.push(args); return { code: 0, stdout: "", stderr: "", timedOut: false }; } } })).finished;
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  assert.equal(done.status, "failed");
+  assert.equal(done.progress.step, "scope");
+  assert.deepEqual(done.progress.stepRuns, { plan: 1, build: 1, scope: 2, check: 1, fix: 1 });
+  assert.match(done.result.failure, /outside the allowed scope \(greet\.txt\): README\.md/);
+  assert.deepEqual(pushes, []);
+  assert.equal(fs.existsSync(ghLog), false, "gh was never invoked");
+  assert.match(fs.readFileSync(pnpmLog, "utf8"), /install --frozen-lockfile/);
+});

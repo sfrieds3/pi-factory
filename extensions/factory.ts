@@ -6,11 +6,11 @@
  * processes in their own worktree. Nothing is pushed or merged: finished jobs are local branches plus a brief.
  */
 import * as fs from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth, wrapTextWithAnsi, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { runChild } from "../src/child.ts";
-import { completeSpec } from "../src/completion.ts";
+import { completeSpec, type CompletionDisclosure } from "../src/completion.ts";
 import { DefinitionError, describeDefinition, loadDefinition, repoFactoryDir } from "../src/definition.ts";
 import { approve, assessSpec, authorizeDrain, cancel, clean, drain, enqueue, initFactoryDir, retry, SpecReviewChanged, specProblems, updateSpec } from "../src/factory.ts";
 import { effectiveLimits } from "../src/limits.ts";
@@ -53,6 +53,116 @@ export function formatJob(job: Job): string {
   if (job.result.briefPath) lines.push("", `brief: ${job.result.briefPath}`);
   lines.push("", "History:", ...job.history.slice(-8).map((event) => `  ${event.at.slice(5, 16).replace("T", " ")} ${event.status}${event.note ? ` — ${event.note}` : ""}`));
   return lines.join("\n");
+}
+
+/**
+ * A bounded, scrollable review: the spec scrolls inside a window sized to the terminal while the actions stay
+ * visible below it, so a long spec can't push the choices (or the parts being approved) off screen.
+ */
+export class ReviewPane implements Component {
+  private scroll = 0;
+  private selected = 0;
+  private cache?: { width: number; height: number; lines: string[] };
+  private readonly text: string;
+  private readonly actions: string[];
+  private readonly tui: Pick<TUI, "requestRender"> & { terminal: { rows: number } };
+  private readonly theme: Pick<Theme, "fg">;
+  private readonly keybindings: Pick<KeybindingsManager, "matches">;
+  private readonly done: (choice: string | undefined) => void;
+  constructor(text: string, actions: string[], tui: ReviewPane["tui"], theme: ReviewPane["theme"], keybindings: ReviewPane["keybindings"], done: ReviewPane["done"]) {
+    this.text = text;
+    this.actions = actions;
+    this.tui = tui;
+    this.theme = theme;
+    this.keybindings = keybindings;
+    this.done = done;
+  }
+
+  /** Rows for the scrolling body: the pane uses at most ~85% of the terminal and always keeps the actions. */
+  private bodyRows(total: number): number {
+    const budget = Math.max(this.actions.length + 6, Math.floor(this.tui.terminal.rows * 0.85));
+    return Math.max(3, Math.min(total, budget - this.actions.length - 3));
+  }
+
+  private move(lines: number): void {
+    this.scroll += lines;
+    this.cache = undefined;
+    this.tui.requestRender();
+  }
+
+  render(width: number): string[] {
+    const height = this.tui.terminal.rows;
+    if (this.cache?.width === width && this.cache.height === height) return this.cache.lines;
+    const body = this.text.split("\n").flatMap((line) => (line ? wrapTextWithAnsi(line, Math.max(10, width - 2)) : [""]));
+    const rows = this.bodyRows(body.length);
+    this.scroll = Math.max(0, Math.min(this.scroll, body.length - rows));
+    const end = Math.min(body.length, this.scroll + rows);
+    const position = body.length > rows ? `lines ${this.scroll + 1}-${end} of ${body.length} · ↑/↓ choose · PgUp/PgDn or wheel scroll` : "↑/↓ choose";
+    const lines = [
+      ...body.slice(this.scroll, end).map((line) => ` ${line}`),
+      ...Array.from({ length: rows - (end - this.scroll) }, () => ""),
+      this.theme.fg("dim", `─ ${position} · enter selects · esc cancels`),
+      ...this.actions.map((action, index) => (index === this.selected ? this.theme.fg("accent", `> ${action}`) : `  ${action}`)),
+    ].map((line) => truncateToWidth(line, width));
+    this.cache = { width, height, lines };
+    return lines;
+  }
+
+  handleInput(data: string): void {
+    const page = Math.max(1, this.bodyRows(Number.MAX_SAFE_INTEGER) - 1);
+    if (this.keybindings.matches(data, "tui.select.up")) this.selected = (this.selected - 1 + this.actions.length) % this.actions.length;
+    else if (this.keybindings.matches(data, "tui.select.down")) this.selected = (this.selected + 1) % this.actions.length;
+    else if (this.keybindings.matches(data, "tui.select.pageUp")) return this.move(-page);
+    else if (this.keybindings.matches(data, "tui.select.pageDown")) return this.move(page);
+    else if (this.keybindings.matches(data, "tui.select.confirm")) return this.done(this.actions[this.selected]);
+    else if (this.keybindings.matches(data, "tui.select.cancel")) return this.done(undefined);
+    else return;
+    this.move(0);
+  }
+
+  handleMouse(event: TuiMouseEvent) {
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    this.move(event.wheelDelta);
+    return { handled: true };
+  }
+
+  invalidate(): void {
+    this.cache = undefined;
+  }
+}
+
+/** What a model completion request would send, phrased for the consent prompt. */
+export function describeDisclosure(model: string, disclosure: CompletionDisclosure, imported = false): string {
+  return [
+    `Ask ${model} to suggest missing spec details (${disclosure.repair.join(", ") || "re-check open questions"})?`,
+    "",
+    "This sends to the active model provider:",
+    `- the draft's ${disclosure.fields.join(", ")}${imported ? " (the goal includes the tdo item's body and notes as imported into the draft)" : ""}`,
+    ...(disclosure.files.length ? [`- tracked text from the resolved base: ${disclosure.files.join(", ")}`] : []),
+    ...(disclosure.checks.length ? [`- check commands found on that base: ${disclosure.checks.join(", ")}`] : []),
+    ...(disclosure.questions.length ? [`- ${disclosure.questions.length} open question(s) from the last review`] : []),
+    "",
+    `It does not send setup commands, paths, base, pipeline, budget${imported ? ", or the raw tdo item beyond your edited draft" : ""}. The model has no tools and runs nothing. Decline to continue manually.`,
+  ].join("\n");
+}
+
+function chooseReviewAction(ctx: ExtensionContext, summary: string, actions: string[], blocked: { kind: "question" | "permission"; message: string }): Promise<string | undefined> {
+  if (ctx.mode !== "tui") return ctx.ui.select(summary, actions);
+  // An inline custom component still renders in Pi's height-limited fullscreen editor dock.
+  return ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => new ReviewPane(summary, actions, tui, theme, keybindings, done), {
+    overlay: true,
+    overlayOptions: { width: "95%" },
+    blocked,
+  });
+}
+
+async function consentToCompletion(ctx: ExtensionContext, disclosure: CompletionDisclosure, imported: boolean): Promise<boolean> {
+  const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "the active model";
+  const summary = describeDisclosure(model, disclosure, imported);
+  const title = "Use model completion?";
+  if (ctx.mode !== "tui") return ctx.ui.confirm(title, summary);
+  const useModel = "Use model completion";
+  return await chooseReviewAction(ctx, summary, ["Continue manually", useModel], { kind: "permission", message: title }) === useModel;
 }
 
 const SUBCOMMANDS = ["add", "list", "show", "edit", "drain", "stop", "approve", "reject", "retry", "cancel", "clean", "from-tdo", "init", "check", "trust", "help"];
@@ -179,11 +289,17 @@ export default function factoryExtension(pi: ExtensionAPI) {
     const original = await editSpec(ctx, title, text);
     if (!original) return "Cancelled.";
     const imported = source.type === "tdo" ? text : undefined;
-    const provenance = source.type === "tdo" ? { ref: source.ref, fileRef: source.fileRef, imported } : {};
     let draft = original;
     let generated: { baseCommit: string | undefined; checks: string[] } | undefined;
     let assumptions: string[] = [];
-    let unresolved: string[] = [];
+    // Open questions from a model review stay blocking across edits until a fresh review clears them or the person
+    // explicitly marks them resolved.
+    let questions: string[] = [];
+    const complete = ctx.model && ctx.modelRegistry?.streamSimple ? async (systemPrompt: string, content: string) => {
+      const response = await ctx.modelRegistry.streamSimple(ctx.model!, { systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }] }, { maxTokens: 2500, signal: AbortSignal.timeout(60_000), cacheRetention: "none" }).result();
+      if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall")) throw new Error("Incomplete model response.");
+      return response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
+    } : undefined;
     for (;;) {
       const assessed = await assessSpec(repo, draft);
       const { definition, base, baseCommit, baseProblem, pipeline } = assessed;
@@ -193,15 +309,15 @@ export default function factoryExtension(pi: ExtensionAPI) {
         generated = undefined;
         ctx.ui.notify("The base changed; any suggested checks must be grounded on the new base.", "info");
       }
-      const proposal = await completeSpec(repo, draft, assessed, provenance, async (systemPrompt, content) => {
-        if (!ctx.model || !ctx.modelRegistry?.streamSimple) throw new Error("No active completion model.");
-        const response = await ctx.modelRegistry.streamSimple(ctx.model, { systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }] }, { maxTokens: 2500, signal: AbortSignal.timeout(60_000), cacheRetention: "none" }).result();
-        if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall")) throw new Error("Incomplete model response.");
-        return response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
+      const proposal = await completeSpec(repo, draft, assessed, { fileRef: source.type === "tdo" ? source.fileRef : undefined }, {
+        questions,
+        complete,
+        consent: (disclosure) => consentToCompletion(ctx, disclosure, source.type === "tdo"),
       });
+      questions = proposal.questions;
       const spec = proposal.spec;
       const reviewAssumptions = [...new Set([...assumptions, ...proposal.assumptions])];
-      const problems = [...new Set([...specProblems(spec, definition), ...(baseProblem ? [baseProblem] : []), ...unresolved, ...proposal.blockers])];
+      const problems = [...new Set([...specProblems(spec, definition), ...(baseProblem ? [baseProblem] : []), ...questions, ...proposal.blockers])];
       const summary = ["Review factory spec (queue only; does not build)",
         ...(source.type === "tdo" ? [`Source: tdo #${source.ref}${source.fileRef ? ` — ${source.fileRef}` : ""}`] : []),
         `Resolved base: ${base}${baseCommit ? ` (${baseCommit})` : " (unresolved)"} · Pipeline: ${pipeline}${spec.paths.length ? "" : " · Scope: unrestricted"}${spec.maxCostUsd ? "" : " · Budget: factory default"}`,
@@ -211,19 +327,24 @@ export default function factoryExtension(pi: ExtensionAPI) {
       ].join("\n");
       const edit = "Edit and review again";
       const approve = "Approve and queue";
+      const resolve = "Mark open questions resolved";
       const save = "Save as needs-spec";
       const decline = "Decline completion (save original as needs-spec)";
-      const choice = await ctx.ui.select(summary, [edit, ...(!problems.length ? [approve] : []), save, ...(spec !== draft ? [decline] : []), "Discard"]);
+      const actions = [edit, ...(!problems.length ? [approve] : []), ...(questions.length ? [resolve] : []), save, ...(spec !== draft ? [decline] : []), "Discard"];
+      const choice = await chooseReviewAction(ctx, summary, actions, { kind: "question", message: "Review factory spec" });
+      const suggested = new Set([...(generated?.checks ?? []), ...spec.verify.filter((command) => !draft.verify.includes(command))]);
       if (choice === edit) {
         const edited = await editSpec(ctx, title, formatSpecText(spec));
         if (!edited) return "Cancelled.";
-        // Reopening a proposal or changing only build settings doesn't answer missing spec details.
-        const requestedWork = ({ title, goal, acceptance, verify }: Job["spec"]) => JSON.stringify([title, goal, acceptance, verify]);
-        unresolved = requestedWork(edited) === requestedWork(spec) ? [...new Set([...unresolved, ...proposal.blockers])] : [];
-        const checks = edited.verify.filter((command) => generated?.checks.includes(command) || (spec.verify.includes(command) && !draft.verify.includes(command)));
+        const checks = edited.verify.filter((command) => suggested.has(command));
         generated = checks.length ? { baseCommit, checks } : undefined;
         assumptions = reviewAssumptions;
         draft = edited;
+      } else if (choice === resolve) {
+        assumptions = [...new Set([...reviewAssumptions, ...questions.map((question) => `Resolved by the requester: ${question}`)])];
+        questions = [];
+        generated = suggested.size ? { baseCommit, checks: [...suggested] } : undefined;
+        draft = spec;
       } else if (choice === save || choice === decline) {
         return describeQueued(await enqueue(repo, choice === decline ? original : spec, source, {
           review: { original, imported, assumptions: choice === decline ? [] : reviewAssumptions },
