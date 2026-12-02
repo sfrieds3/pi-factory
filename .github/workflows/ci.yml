@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu only: macOS runners bill at 10x on private repos; develop and test locally on macOS.
+        os: [ubuntu-latest]
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Validate the bundled default .factory/
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            const { loadDefinitionFrom, DEFAULTS_DIR, describeDefinition } = await import("./src/definition.ts");
+            console.log(describeDefinition(loadDefinitionFrom(DEFAULTS_DIR, true)));
+          '
+      - name: Check the package contents
+        shell: bash
+        run: |
+          npm pack --dry-run --json | node -e '
+            const files = JSON.parse(require("fs").readFileSync(0, "utf8"))[0].files.map((f) => f.path);
+            const need = ["extensions/factory.ts", "src/pipeline.ts", "defaults/factory/factory.yaml", "defaults/factory/workers/builder/AGENTS.md"];
+            const missing = need.filter((f) => !files.includes(f));
+            const leaked = files.filter((f) => f.startsWith("tests/"));
+            if (missing.length || leaked.length) { console.error({ missing, leaked }); process.exit(1); }
+            console.log(`${files.length} files packed`);
+          '
+
+  # Releases are versioned from commit messages, and PRs are squash-merged with the
+  # PR title as the commit message, so titles must be conventional commits.
+  pr-title:
+    name: Conventional PR title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

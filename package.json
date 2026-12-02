@@ -1,10 +1,15 @@
 {
   "name": "pi-factory",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "private": true,
-  "description": "A local AI factory for Pi: queue well-specified jobs, build each in its own git worktree with a child Pi, verify, review, and hand back ready branches.",
+  "description": "A local AI factory for Pi: queue well-specified jobs and run them through YAML-defined pipelines of child Pi workers in git worktrees, handing back reviewed branches.",
   "type": "module",
   "license": "MIT",
+  "author": "Scott F",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sfrieds3/pi-factory.git"
+  },
   "keywords": [
     "pi-package"
   ],
@@ -22,15 +27,6 @@
       "./extensions/factory.ts"
     ]
   },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
-  },
-  "devDependencies": {
-    "@types/node": "^26.0.0",
-    "typescript": "^7.0.0"
-  },
   "dependencies": {
     "yaml": "^2.9.1"
   },
@@ -40,5 +36,14 @@
     "defaults",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^7.0.0"
+  }
 }
