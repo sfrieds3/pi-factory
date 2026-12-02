@@ -20,6 +20,8 @@ import { workerArgs } from "./workers.ts";
 export type PipelineDeps = {
   runChild: (options: ChildOptions) => Promise<ChildResult>;
   onProgress?: (job: Job, text: string) => void;
+  /** Runner for the factory-owned PR push; tests substitute a fake. */
+  runPrGit?: typeof run;
   /** Program used for PR steps; tests substitute a fake. */
   ghCommand?: string;
 };
@@ -204,7 +206,7 @@ async function runPrStep(ctx: Context, step: PrStep): Promise<StepResult> {
   const render = async (template: string) => (await renderTemplate(template, resolver(ctx, step.name))).trim();
   if (!(await changedFiles(worktree, job.result.baseCommit!)).length) return { outcome: "fail", findings: [`Step ${step.name}: nothing to open a PR for; the branch has no changes.`] };
 
-  const push = await run("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
+  const push = await (ctx.deps.runPrGit ?? run)("git", ["push", "--force-with-lease", "-u", step.remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, timeoutMs: 120_000 });
   if (push.code !== 0) return { outcome: "error", findings: [`Step ${step.name}: git push to ${step.remote} failed: ${(push.stderr || push.stdout).trim().slice(-800)}`] };
 
   const existing = await run(gh, ["pr", "view", branch, "--json", "url,state", "--jq", "select(.state==\"OPEN\") | .url"], { cwd: worktree, timeoutMs: 60_000 });

@@ -12,7 +12,9 @@ const n = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, "utf8
 fs.writeFileSync(counterFile, String(n + 1));
 const steps = script[role] ?? script.build;
 const step = steps[Math.min(n, steps.length - 1)];
-fs.appendFileSync(`${process.env.FAKE_PI_SCRIPT}.log`, JSON.stringify({ role, args, prompt, cwd: process.cwd(), push: process.env.GIT_CONFIG_KEY_0 }) + "\n");
+// The child guard is appended after inherited Git config, which may already include a push guard.
+const push = process.env[`GIT_CONFIG_KEY_${Number(process.env.GIT_CONFIG_COUNT ?? 0) - 1}`];
+fs.appendFileSync(`${process.env.FAKE_PI_SCRIPT}.log`, JSON.stringify({ role, args, prompt, cwd: process.cwd(), push }) + "\n");
 const emit = (record) => process.stdout.write(JSON.stringify(record) + "\n");
 emit({ type: "session", version: 3 });
 for (const [file, content] of Object.entries(step.write ?? {})) fs.writeFileSync(file, content);

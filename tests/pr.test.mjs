@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
@@ -33,28 +32,34 @@ pipelines:
 
 function prSandbox(script) {
   const s = sandbox(script, { factory: FACTORY });
-  const remote = path.join(s.dir, "remote.git");
-  execFileSync("git", ["init", "-q", "--bare", remote]);
-  s.git("remote", "add", "origin", remote);
-  s.git("push", "-q", "origin", "main");
   const ghLog = path.join(s.dir, "gh.log");
   process.env.FAKE_GH_LOG = ghLog;
   delete process.env.FAKE_GH_FAIL;
   trust(loadDefinition(s.repo));
   const ghCalls = () => (fs.existsSync(ghLog) ? fs.readFileSync(ghLog, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
-  const go = () => drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, ghCommand: FAKE_GH } });
-  return { ...s, remote, ghCalls, go };
+  const pushes = [];
+  const runPrGit = async (command, args, { cwd }) => {
+    pushes.push({ command, args, cwd });
+    return { code: 0, stdout: "", stderr: "", timedOut: false };
+  };
+  const go = () => drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, ghCommand: FAKE_GH, runPrGit } });
+  return { ...s, pushes, ghCalls, go };
 }
 
 const spec = (title = "feat(greet): add greeting") => normalizeSpec({ title, goal: "Create greet.txt containing a friendly greeting.", acceptance: ["greet.txt says hello"], verify: ["grep -q hello greet.txt"] });
 
-test("a pr step pushes the branch with the factory's credentials and opens a draft PR", async () => {
+test("a pr step requests a factory-owned push of the job branch and opens a draft PR", async () => {
   const s = prSandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
   await enqueue(s.repo, spec());
   const [done] = (await s.go()).finished;
   assert.equal(done.status, "ready", done.result.failure);
   assert.equal(done.result.prUrl, "https://example.com/demo/demo-app/pull/7");
-  assert.equal(execFileSync("git", ["--git-dir", s.remote, "show", `${done.result.branch}:greet.txt`], { encoding: "utf8" }), "hello\n");
+  assert.deepEqual(s.pushes, [{
+    command: "git",
+    args: ["push", "--force-with-lease", "-u", "origin", `HEAD:refs/heads/${done.result.branch}`],
+    cwd: done.result.worktree,
+  }]);
+  assert.equal(s.git("show", `${done.result.branch}:greet.txt`), "hello");
   const create = s.ghCalls().find((args) => args[1] === "create");
   assert.deepEqual(create.slice(create.indexOf("--title"), create.indexOf("--title") + 2), ["--title", "feat(greet): add greeting"]);
   assert.ok(create.includes("--draft"));
