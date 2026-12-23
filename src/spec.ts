@@ -29,7 +29,9 @@ export type JobSpec = {
   maxCostUsd?: number;
 };
 
-export type JobSource = { type: "manual" } | { type: "tool" } | { type: "tdo"; ref: string };
+export type JobSource = { type: "manual" } | { type: "tool" } | { type: "tdo"; ref: string; fileRef?: string };
+
+export type SpecReview = { original: JobSpec; imported?: string; assumptions: string[] };
 
 export type JobEvent = { at: string; status: JobStatus; note?: string };
 
@@ -67,6 +69,7 @@ export type Job = {
   repo: string;
   spec: JobSpec;
   source: JobSource;
+  review?: SpecReview;
   status: JobStatus;
   problems: string[];
   createdAt: string;
@@ -77,6 +80,92 @@ export type Job = {
 };
 
 const MIN_GOAL_CHARS = 20;
+
+function vague(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^(?:tbd|todo|n\/?a|placeholder|none|works?(?: correctly| as expected)?|done)$/i.test(normalized)) return true;
+  return /^(?:(?:just )?(?:make|ensure) )?(?:(?:the |all )?(?:app|code|feature|change|tests?|build)|it|this|everything) (?:should )?(?:works?(?: correctly| as expected)?|better|passes?)$|^(?:fix|improve) (?:it|everything|(?:the )?(?:app|code|issue|bug|problem))$/i.test(normalized);
+}
+
+export const isVagueCriterion = (criterion: string): boolean => criterion.trim().length < 3 || vague(criterion);
+
+/** A command that always succeeds without checking anything. */
+const NOOP = /^(?:(?:command|builtin)\s+)?(?:true|:)(?:\s|$)|^exit(?:\s+0)?$|^(?:echo|printf)(?:\s+[^|;&]*)?$|^(?:(?:ba)?sh -c ['"]?(?:true|:|exit 0)['"]?|node -e ['"]process\.exit\(0\);?['"])$|^(?:node|npm|pnpm|yarn|bun|python3?|cargo)\s+--(?:version|help)$/;
+const EXIT_ZERO = /^exit(?:\s+0)?$/;
+
+/**
+ * Split a command into top-level `;`/newline lists of `&&`/`||` elements, ignoring separators inside quotes and
+ * dropping comments. Deliberately small: it understands only what the no-op check needs.
+ */
+function shellLists(command: string): { elements: string[]; ops: string[] }[] {
+  const lists: { elements: string[]; ops: string[] }[] = [];
+  let current = { elements: [] as string[], ops: [] as string[] };
+  let element = "";
+  let quote: string | undefined;
+  const endElement = () => { current.elements.push(element.trim()); element = ""; };
+  const endList = () => { endElement(); if (current.elements.some(Boolean)) lists.push(current); current = { elements: [], ops: [] }; };
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (quote) {
+      if (char === quote) quote = undefined;
+      else if (char === "\\" && quote === '"') element += command[i++];
+      element += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      element += char;
+    } else if (char === "\\") {
+      element += char + (command[++i] ?? "");
+    } else if (char === "#" && (!element || /\s$/.test(element))) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+    } else if (char === ";" || char === "\n") {
+      // A logical operator at the end of a line continues on the next line.
+      if (char === "\n" && current.ops.length > 0 && !element.trim()) continue;
+      endList();
+    } else if ((char === "&" || char === "|") && command[i + 1] === char) {
+      endElement();
+      current.ops.push(char + char);
+      i++;
+    } else {
+      element += char;
+    }
+  }
+  endList();
+  return lists;
+}
+
+type ShellStatus = "ok" | "fail" | "exit";
+
+function advanceStatus(states: Set<ShellStatus>, element: string, op?: string): Set<ShellStatus> {
+  const outcomes: ShellStatus[] = EXIT_ZERO.test(element) ? ["exit"] : !element || NOOP.test(element) ? ["ok"] : ["ok", "fail"];
+  const next = new Set<ShellStatus>();
+  for (const state of states) {
+    const runs = state !== "exit" && (op === undefined || (op === "&&") === (state === "ok"));
+    for (const outcome of runs ? outcomes : [state]) next.add(outcome);
+  }
+  return next;
+}
+
+/**
+ * Reject clear placeholders and shell constructs whose exit status cannot reflect a real check. Each command element
+ * is either a no-op (always succeeds), `exit 0` (ends the shell successfully), or a check whose result is unknown.
+ * The command is a no-op when no combination of check results can make it fail, evaluating `&&`/`||` left to right
+ * as the shell does. So `npm test || true`, `true || npm test` and `npm test; exit 0` are rejected, while harmless
+ * setup or cleanup before the check (`: > out.log && pnpm test`, `rm -r x || true && pnpm test`,
+ * `rm -r x || true; pnpm test`) leaves the check's status intact and is accepted.
+ */
+export function isNoopCheck(command: string): boolean {
+  const text = command.trim();
+  if (/^(?:tbd|todo|n\/?a|placeholder|false)[.!?]*$/i.test(text)) return true;
+  // Reachable shell states, evaluating `&&`/`||` left to right: a status of ok or fail, or a shell already ended
+  // by `exit 0`. The command is a no-op when no reachable path can end in fail.
+  let states = new Set<ShellStatus>(["ok"]);
+  for (const { elements, ops } of shellLists(command)) {
+    for (const [at, element] of elements.entries()) {
+      states = advanceStatus(states, element, ops[at - 1]);
+    }
+  }
+  return !states.has("fail");
+}
 
 function cleanList(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
@@ -110,11 +199,20 @@ export function normalizeSpec(input: Record<string, unknown>): JobSpec {
  * Deterministic triage: returns what is missing. An empty list means the spec is buildable. This deliberately
  * rejects freely; a person fixes the spec with `/factory edit`.
  */
+export function contentProblems(spec: JobSpec, require: readonly SpecField[]): Partial<Record<SpecField, string>> {
+  const problems: Partial<Record<SpecField, string>> = {};
+  const goal = spec.goal.replace(/^Relevant location: .*$/gm, "").trim();
+  if (require.includes("goal") && goal.length < MIN_GOAL_CHARS) problems.goal = `Goal is missing or too short (${goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`;
+  else if (goal && vague(goal)) problems.goal = "Goal is too vague: describe the requested change.";
+  if (require.includes("acceptance") && !spec.acceptance.length) problems.acceptance = "No acceptance criteria: list what must be true when the job is done.";
+  else if (spec.acceptance.some(isVagueCriterion)) problems.acceptance = "Acceptance criteria are too vague: describe observable outcomes.";
+  if (require.includes("verify") && !spec.verify.length) problems.verify = "No verify commands: give at least one command that exits 0 only when the change works.";
+  else if (spec.verify.some(isNoopCheck)) problems.verify = "Verify commands contain an obvious no-op or mask failures; use a real check.";
+  return problems;
+}
+
 export function triage(spec: JobSpec, require: readonly SpecField[] = ["goal", "acceptance", "verify"]): string[] {
-  const problems: string[] = [];
-  if (require.includes("goal") && spec.goal.length < MIN_GOAL_CHARS) problems.push(`Goal is missing or too short (${spec.goal.length} chars; need ${MIN_GOAL_CHARS}+ describing the change).`);
-  if (require.includes("acceptance") && !spec.acceptance.length) problems.push("No acceptance criteria: list what must be true when the job is done.");
-  if (require.includes("verify") && !spec.verify.length) problems.push("No verify commands: give at least one command that exits 0 only when the change works.");
+  const problems = Object.values(contentProblems(spec, require));
   for (const entry of spec.paths) {
     if (entry.startsWith("/") || entry.split("/").includes("..")) problems.push(`Path scope "${entry}" must be repo-relative and stay inside the repo.`);
   }
@@ -152,8 +250,10 @@ export function parseSpecText(text: string): JobSpec {
     const [, key, value] = match;
     if (LIST_KEYS.has(key)) {
       if (value.trim()) (input[key] as string[]).push(value.trim());
-    } else if (SCALAR_KEYS.has(key)) input[key] = value.trim();
-    else throw new Error(`Unknown header key "${key}". Use: ${[...SCALAR_KEYS, ...LIST_KEYS].join(", ")}.`);
+    } else if (SCALAR_KEYS.has(key)) {
+      if (key === "maxCostUsd" && value.trim() && positive(value) === undefined) throw new Error("maxCostUsd must be a positive number.");
+      input[key] = value.trim();
+    } else throw new Error(`Unknown header key "${key}". Use: ${[...SCALAR_KEYS, ...LIST_KEYS].join(", ")}.`);
   }
   const heading = body.findIndex((line) => /^#{1,6}\s*acceptance\b/i.test(line.trim()));
   const goalLines = heading === -1 ? body : body.slice(0, heading);

@@ -6,15 +6,17 @@
  * processes in their own worktree. Nothing is pushed or merged: finished jobs are local branches plus a brief.
  */
 import * as fs from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth, wrapTextWithAnsi, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { runChild } from "../src/child.ts";
+import { completeSpec, type CompletionDisclosure } from "../src/completion.ts";
 import { DefinitionError, describeDefinition, loadDefinition, repoFactoryDir } from "../src/definition.ts";
-import { approve, cancel, clean, drain, enqueue, initFactoryDir, retry, updateSpec } from "../src/factory.ts";
+import { approve, assessSpec, authorizeDrain, cancel, clean, drain, enqueue, initFactoryDir, retry, SpecReviewChanged, specProblems, updateSpec } from "../src/factory.ts";
 import { effectiveLimits, type EffectiveLimits } from "../src/limits.ts";
 import { isTrusted, trust } from "../src/trust.ts";
-import { mainCheckout, run } from "../src/git.ts";
-import { formatSpecText, normalizeSpec, parseSpecText, type Job, type JobStatus } from "../src/spec.ts";
+import { mainCheckout } from "../src/git.ts";
+import { formatSpecText, normalizeSpec, parseSpecText, type Job, type JobSource, type JobStatus } from "../src/spec.ts";
 import { costToday, findJob, listJobs } from "../src/store.ts";
 import { createMonitor, STATUS_ORDER } from "./monitor.ts";
 
@@ -36,7 +38,8 @@ export function formatList(jobs: Job[]): string {
 export function formatJob(job: Job): string {
   const lines = [`${job.spec.title}`, `id: ${job.id}`, `status: ${job.status}`, `repo: ${job.repo}`, `pipeline: ${job.progress.pipeline}${job.progress.step ? ` (step ${job.progress.step})` : ""}`];
   if (job.progress.waitingMessage) lines.push(`waiting: ${job.progress.waitingMessage} — /factory approve ${job.id} or /factory reject ${job.id} <why>`);
-  if (job.source.type === "tdo") lines.push(`source: tdo ${job.source.ref}`);
+  if (job.source.type === "tdo") lines.push(`source: tdo ${job.source.ref}${job.source.fileRef ? ` (${job.source.fileRef})` : ""}`);
+  if (job.review?.assumptions.length) lines.push("", "Spec review assumptions:", ...job.review.assumptions.map((item) => `- ${item}`));
   if (job.result.branch) lines.push(`branch: ${job.result.branch}`);
   if (job.result.prUrl) lines.push(`pr: ${job.result.prUrl}`);
   if (job.result.worktree) lines.push(`worktree: ${job.result.worktree}`);
@@ -51,11 +54,121 @@ export function formatJob(job: Job): string {
   return lines.join("\n");
 }
 
+/**
+ * A bounded, scrollable review: the spec scrolls inside a window sized to the terminal while the actions stay
+ * visible below it, so a long spec can't push the choices (or the parts being approved) off screen.
+ */
+export class ReviewPane implements Component {
+  private scroll = 0;
+  private selected = 0;
+  private cache?: { width: number; height: number; lines: string[] };
+  private readonly text: string;
+  private readonly actions: string[];
+  private readonly tui: Pick<TUI, "requestRender"> & { terminal: { rows: number } };
+  private readonly theme: Pick<Theme, "fg">;
+  private readonly keybindings: Pick<KeybindingsManager, "matches">;
+  private readonly done: (choice: string | undefined) => void;
+  constructor(text: string, actions: string[], tui: ReviewPane["tui"], theme: ReviewPane["theme"], keybindings: ReviewPane["keybindings"], done: ReviewPane["done"]) {
+    this.text = text;
+    this.actions = actions;
+    this.tui = tui;
+    this.theme = theme;
+    this.keybindings = keybindings;
+    this.done = done;
+  }
+
+  /** Rows for the scrolling body: the pane uses at most ~85% of the terminal and always keeps the actions. */
+  private bodyRows(total: number): number {
+    const budget = Math.max(this.actions.length + 6, Math.floor(this.tui.terminal.rows * 0.85));
+    return Math.max(3, Math.min(total, budget - this.actions.length - 3));
+  }
+
+  private move(lines: number): void {
+    this.scroll += lines;
+    this.cache = undefined;
+    this.tui.requestRender();
+  }
+
+  render(width: number): string[] {
+    const height = this.tui.terminal.rows;
+    if (this.cache?.width === width && this.cache.height === height) return this.cache.lines;
+    const body = this.text.split("\n").flatMap((line) => (line ? wrapTextWithAnsi(line, Math.max(10, width - 2)) : [""]));
+    const rows = this.bodyRows(body.length);
+    this.scroll = Math.max(0, Math.min(this.scroll, body.length - rows));
+    const end = Math.min(body.length, this.scroll + rows);
+    const position = body.length > rows ? `lines ${this.scroll + 1}-${end} of ${body.length} · ↑/↓ choose · PgUp/PgDn or wheel scroll` : "↑/↓ choose";
+    const lines = [
+      ...body.slice(this.scroll, end).map((line) => ` ${line}`),
+      ...Array.from({ length: rows - (end - this.scroll) }, () => ""),
+      this.theme.fg("dim", `─ ${position} · enter selects · esc cancels`),
+      ...this.actions.map((action, index) => (index === this.selected ? this.theme.fg("accent", `> ${action}`) : `  ${action}`)),
+    ].map((line) => truncateToWidth(line, width));
+    this.cache = { width, height, lines };
+    return lines;
+  }
+
+  handleInput(data: string): void {
+    const page = Math.max(1, this.bodyRows(Number.MAX_SAFE_INTEGER) - 1);
+    if (this.keybindings.matches(data, "tui.select.up")) this.selected = (this.selected - 1 + this.actions.length) % this.actions.length;
+    else if (this.keybindings.matches(data, "tui.select.down")) this.selected = (this.selected + 1) % this.actions.length;
+    else if (this.keybindings.matches(data, "tui.select.pageUp")) return this.move(-page);
+    else if (this.keybindings.matches(data, "tui.select.pageDown")) return this.move(page);
+    else if (this.keybindings.matches(data, "tui.select.confirm")) return this.done(this.actions[this.selected]);
+    else if (this.keybindings.matches(data, "tui.select.cancel")) return this.done(undefined);
+    else return;
+    this.move(0);
+  }
+
+  handleMouse(event: TuiMouseEvent) {
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    this.move(event.wheelDelta);
+    return { handled: true };
+  }
+
+  invalidate(): void {
+    this.cache = undefined;
+  }
+}
+
+/** What a model completion request would send, phrased for the consent prompt. */
+export function describeDisclosure(model: string, disclosure: CompletionDisclosure, imported = false): string {
+  return [
+    `Ask ${model} to suggest missing spec details (${disclosure.repair.join(", ") || "re-check open questions"})?`,
+    "",
+    "This sends to the active model provider:",
+    `- the draft's ${disclosure.fields.join(", ")}${imported ? " (the goal includes the tdo item's body and notes as imported into the draft)" : ""}`,
+    ...(disclosure.files.length ? [`- tracked text from the resolved base: ${disclosure.files.join(", ")}`] : []),
+    ...(disclosure.checks.length ? [`- check commands found on that base: ${disclosure.checks.join(", ")}`] : []),
+    ...(disclosure.questions.length ? [`- ${disclosure.questions.length} open question(s) from the last review`] : []),
+    "",
+    `It does not send setup commands, paths, base, pipeline, budget${imported ? ", or the raw tdo item beyond your edited draft" : ""}. The model has no tools and runs nothing. Decline to continue manually.`,
+  ].join("\n");
+}
+
+function chooseReviewAction(ctx: ExtensionContext, summary: string, actions: string[], blocked: { kind: "question" | "permission"; message: string }): Promise<string | undefined> {
+  if (ctx.mode !== "tui") return ctx.ui.select(summary, actions);
+  // An inline custom component still renders in Pi's height-limited fullscreen editor dock.
+  return ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => new ReviewPane(summary, actions, tui, theme, keybindings, done), {
+    overlay: true,
+    overlayOptions: { width: "95%" },
+    blocked,
+  });
+}
+
+async function consentToCompletion(ctx: ExtensionContext, disclosure: CompletionDisclosure, imported: boolean): Promise<boolean> {
+  const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "the active model";
+  const summary = describeDisclosure(model, disclosure, imported);
+  const title = "Use model completion?";
+  if (ctx.mode !== "tui") return ctx.ui.confirm(title, summary);
+  const useModel = "Use model completion";
+  return await chooseReviewAction(ctx, summary, ["Continue manually", useModel], { kind: "permission", message: title }) === useModel;
+}
+
 const SUBCOMMANDS = ["add", "list", "show", "monitor", "edit", "drain", "stop", "approve", "reject", "retry", "cancel", "clean", "from-tdo", "init", "check", "trust", "help"];
 
 const HELP = [
-  "/factory add [title]        write a job spec in the editor and queue it",
-  "/factory from-tdo [ref]     turn a tdo item into a job spec (opens the editor)",
+  "/factory add [title]        draft and review a job spec before queueing",
+  "/factory from-tdo [ref]     draft and review a job spec from a tdo item",
   "/factory list               jobs for this repo",
   "/factory show <id>          details, findings, brief",
   "/factory monitor           live queue, step logs, budgets, and actions",
@@ -110,8 +223,10 @@ export default function factoryExtension(pi: ExtensionAPI) {
       if (!ok) return "Not approved; nothing drained.";
       trust(definition);
     }
+    if (draining) return "A drain is already running. /factory stop first.";
     const limits = effectiveLimits(definition);
-    const queued = listJobs({ repo, statuses: ["queued"] }).length;
+    const authorized = authorizeDrain(repo, (text) => ctx.hasUI && ctx.ui.notify(text, "info"));
+    const queued = authorized.size;
     if (!queued) return "Nothing queued.";
     const controller = new AbortController();
     const state = { controller, repo, progress: new Map<string, string>(), limits };
@@ -120,11 +235,12 @@ export default function factoryExtension(pi: ExtensionAPI) {
     void drain({
       repo,
       definition,
+      authorized,
       limits,
       limit,
       signal: controller.signal,
       deps: {
-        runChild: (await import("../src/child.ts")).runChild,
+        runChild,
         onProgress: (job, text) => {
           state.progress.set(job.id, text);
           renderStatus(ctx);
@@ -135,7 +251,6 @@ export default function factoryExtension(pi: ExtensionAPI) {
         renderStatus(ctx);
         report(job);
       },
-      onNote: (text) => ctx.hasUI && ctx.ui.notify(text, "info"),
     })
       .then((summary) => {
         if (ctx.hasUI) {
@@ -170,10 +285,89 @@ export default function factoryExtension(pi: ExtensionAPI) {
     return job.status === "needs-spec" ? `Saved ${job.id} as needs-spec:\n${job.problems.map((problem) => `- ${problem}`).join("\n")}\nFix it with /factory edit ${job.id}.` : `Queued ${job.id}. Run /factory drain to build it.`;
   }
 
-  async function tdoSpec(ctx: ExtensionContext, ref: string | undefined): Promise<{ text: string; ref: string } | undefined> {
+  async function reviewSpec(ctx: ExtensionContext, repo: string, title: string, text: string, source: JobSource): Promise<string> {
+    const original = await editSpec(ctx, title, text);
+    if (!original) return "Cancelled.";
+    const imported = source.type === "tdo" ? text : undefined;
+    let draft = original;
+    let generated: { baseCommit: string | undefined; checks: string[] } | undefined;
+    let assumptions: string[] = [];
+    // Open questions from a model review stay blocking across edits until a fresh review clears them or the person
+    // explicitly marks them resolved.
+    let questions: string[] = [];
+    const complete = ctx.model && ctx.modelRegistry?.streamSimple ? async (systemPrompt: string, content: string) => {
+      const response = await ctx.modelRegistry.streamSimple(ctx.model!, { systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }] }, { maxTokens: 2500, signal: AbortSignal.timeout(60_000), cacheRetention: "none" }).result();
+      if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall")) throw new Error("Incomplete model response.");
+      return response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
+    } : undefined;
+    for (;;) {
+      const assessed = await assessSpec(repo, draft);
+      const { definition, base, baseCommit, baseProblem, pipeline } = assessed;
+      if (generated && generated.baseCommit !== baseCommit) {
+        const checks = generated.checks;
+        draft = { ...draft, verify: draft.verify.filter((command) => !checks.includes(command)) };
+        generated = undefined;
+        ctx.ui.notify("The base changed; any suggested checks must be grounded on the new base.", "info");
+      }
+      const proposal = await completeSpec(repo, draft, assessed, { fileRef: source.type === "tdo" ? source.fileRef : undefined }, {
+        questions,
+        complete,
+        consent: (disclosure) => consentToCompletion(ctx, disclosure, source.type === "tdo"),
+      });
+      questions = proposal.questions;
+      const spec = proposal.spec;
+      const reviewAssumptions = [...new Set([...assumptions, ...proposal.assumptions])];
+      const problems = [...new Set([...specProblems(spec, definition), ...(baseProblem ? [baseProblem] : []), ...questions, ...proposal.blockers])];
+      const summary = ["Review factory spec (queue only; does not build)",
+        ...(source.type === "tdo" ? [`Source: tdo #${source.ref}${source.fileRef ? ` — ${source.fileRef}` : ""}`] : []),
+        `Resolved base: ${base}${baseCommit ? ` (${baseCommit})` : " (unresolved)"} · Pipeline: ${pipeline}${spec.paths.length ? "" : " · Scope: unrestricted"}${spec.maxCostUsd ? "" : " · Budget: factory default"}`,
+        ...(definition.setup.length ? ["Repository setup:", ...definition.setup.map((command) => `- ${command}`)] : []),
+        "", formatSpecText(spec), "Assumptions:", ...(reviewAssumptions.length ? reviewAssumptions.map((item) => `- ${item}`) : ["- None stated."]),
+        ...(problems.length ? ["", "Unresolved:", ...problems.map((problem) => `- ${problem}`)] : []),
+      ].join("\n");
+      const edit = "Edit and review again";
+      const approve = "Approve and queue";
+      const resolve = "Mark open questions resolved";
+      const save = "Save as needs-spec";
+      const decline = "Decline completion (save original as needs-spec)";
+      const actions = [edit, ...(!problems.length ? [approve] : []), ...(questions.length ? [resolve] : []), save, ...(spec !== draft ? [decline] : []), "Discard"];
+      const choice = await chooseReviewAction(ctx, summary, actions, { kind: "question", message: "Review factory spec" });
+      const suggested = new Set([...(generated?.checks ?? []), ...spec.verify.filter((command) => !draft.verify.includes(command))]);
+      if (choice === edit) {
+        const edited = await editSpec(ctx, title, formatSpecText(spec));
+        if (!edited) return "Cancelled.";
+        const checks = edited.verify.filter((command) => suggested.has(command));
+        generated = checks.length ? { baseCommit, checks } : undefined;
+        assumptions = reviewAssumptions;
+        draft = edited;
+      } else if (choice === resolve) {
+        assumptions = [...new Set([...reviewAssumptions, ...questions.map((question) => `Resolved by the requester: ${question}`)])];
+        questions = [];
+        generated = suggested.size ? { baseCommit, checks: [...suggested] } : undefined;
+        draft = spec;
+      } else if (choice === save || choice === decline) {
+        return describeQueued(await enqueue(repo, choice === decline ? original : spec, source, {
+          review: { original, imported, assumptions: choice === decline ? [] : reviewAssumptions },
+          draftProblems: choice === decline ? ["Spec completion was declined."] : problems.length ? problems : ["Draft saved without approval."],
+        }));
+      } else if (choice === approve && !problems.length) {
+        try {
+          return describeQueued(await enqueue(repo, spec, source, { review: { original, imported, assumptions: reviewAssumptions }, approved: { base, baseCommit, definitionHash: definition.hash } }));
+        } catch (error) {
+          if (!(error instanceof SpecReviewChanged)) throw error;
+          ctx.ui.notify(error.message, "warning");
+          // Re-complete from the input, not a proposal based on stale rules or evidence.
+        }
+      } else {
+        return "Cancelled.";
+      }
+    }
+  }
+
+  async function tdoSpec(ctx: ExtensionContext, ref: string | undefined): Promise<{ text: string; ref: string; fileRef?: string } | undefined> {
     let chosen = ref?.trim();
     if (!chosen) {
-      const listed = await run("tdo", ["ls", "--json", "-n", "50"], { cwd: ctx.cwd });
+      const listed = await pi.exec("tdo", ["ls", "--json", "-n", "50"], { cwd: ctx.cwd });
       if (listed.code !== 0) throw new Error(`tdo ls failed: ${listed.stderr.trim() || "is tdo installed?"}`);
       const items = JSON.parse(listed.stdout) as { id: number; title: string; status: string }[];
       const open = items.filter((item) => item.status === "open");
@@ -183,11 +377,11 @@ export default function factoryExtension(pi: ExtensionAPI) {
       if (!picked) return undefined;
       chosen = String(open[labels.indexOf(picked)].id);
     }
-    const shown = await run("tdo", ["show", chosen, "--json"], { cwd: ctx.cwd });
+    const shown = await pi.exec("tdo", ["show", chosen, "--json"], { cwd: ctx.cwd });
     if (shown.code !== 0) throw new Error(`tdo show ${chosen} failed: ${shown.stderr.trim()}`);
     const item = JSON.parse(shown.stdout) as { id: number; title: string; body: string | null; fileRef: string | null; notes?: { text?: string }[] };
     const goal = [item.body ?? "", item.fileRef ? `Relevant location: ${item.fileRef}` : "", ...(item.notes ?? []).map((note) => (note.text ? `Note: ${note.text}` : ""))].filter(Boolean).join("\n\n");
-    return { text: formatSpecText({ title: item.title, goal }), ref: chosen.replace(/^#/, "") };
+    return { text: formatSpecText({ title: item.title.replace(/\s+/g, " "), goal }), ref: chosen.replace(/^#/, ""), fileRef: item.fileRef ?? undefined };
   }
 
   pi.on("session_shutdown", async () => {
@@ -232,17 +426,12 @@ export default function factoryExtension(pi: ExtensionAPI) {
               },
             }), { overlay: true, overlayOptions: { width: "96%", margin: 1 } });
           case "add": {
-            const spec = await editSpec(ctx, "Factory job spec", formatSpecText({ title: rest }));
-            if (!spec) return notify("Cancelled.");
-            return notify(describeQueued(await enqueue(ctx.cwd, spec)));
+            return notify(await reviewSpec(ctx, repo, "Factory job spec", formatSpecText({ title: rest }), { type: "manual" }));
           }
           case "from-tdo": {
             const draft = await tdoSpec(ctx, rest || undefined);
             if (!draft) return notify("Cancelled.");
-            const spec = await editSpec(ctx, `Factory job from tdo #${draft.ref}`, draft.text);
-            if (!spec) return notify("Cancelled.");
-            const job = await enqueue(ctx.cwd, spec, { type: "tdo", ref: draft.ref });
-            return notify(describeQueued(job));
+            return notify(await reviewSpec(ctx, repo, `Factory job from tdo #${draft.ref}`, draft.text, { type: "tdo", ref: draft.ref, fileRef: draft.fileRef }));
           }
           case "edit": {
             const job = needJob();

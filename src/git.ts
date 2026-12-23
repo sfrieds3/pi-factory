@@ -5,9 +5,9 @@ import * as path from "node:path";
 export type RunResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
 
 /** Run a program without a shell. Never throws on a nonzero exit; check `code`. */
-export function run(command: string, args: string[], options: { cwd: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal } ): Promise<RunResult> {
+export function run(command: string, args: string[], options: { cwd: string; timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal } ): Promise<RunResult> {
   return new Promise((resolve) => {
-    execFile(command, args, { cwd: options.cwd, env: options.env ?? process.env, timeout: options.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, signal: options.signal, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
+    execFile(command, args, { cwd: options.cwd, env: options.env ?? process.env, timeout: options.timeoutMs ?? 0, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024, signal: options.signal, killSignal: "SIGTERM" }, (error, stdout, stderr) => {
       const err = error as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean }) | null;
       const code = !err ? 0 : typeof err.code === "number" ? err.code : 1;
       resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && typeof err.code !== "number" ? err.message : "")), timedOut: !!err?.killed && !!options.timeoutMs });
@@ -28,7 +28,7 @@ export async function mainCheckout(cwd: string): Promise<string> {
 }
 
 export async function resolveCommit(repo: string, ref: string): Promise<string> {
-  return git(repo, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
 }
 
 /** origin's default branch when known, otherwise the current HEAD. */
