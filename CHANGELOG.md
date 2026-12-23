@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/sfrieds3/pi-factory/compare/v0.3.0...v0.4.0) (2026-12-23)
+
+
+### Features
+
+* review completed factory specs before queueing ([#10](https://github.com/sfrieds3/pi-factory/issues/10)) ([5cff7e4](https://github.com/sfrieds3/pi-factory/commit/5cff7e4fe8f99d3a3317597d4a5d5bc717015bd9))
+
 ## [0.3.0](https://github.com/sfrieds3/pi-factory/compare/v0.2.0...v0.3.0) (2026-12-02)
 
 
