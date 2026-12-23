@@ -136,6 +136,7 @@ pi install ~/code/pi-factory
 | `/factory add [title]` | Draft and review a job spec before queueing |
 | `/factory from-tdo [ref]` | Draft and review a spec from a [tdo](https://github.com/sfrieds3/tdo) item |
 | `/factory list` / `show <id>` | Jobs for this repo / details, step runs, findings, brief |
+| `/factory monitor` | Open the live queue and job details in Pi |
 | `/factory edit <id>` | Fix a `needs-spec`, `failed`, or `queued` job |
 | `/factory drain [n]` / `stop` | Run queued jobs in the background / stop; in-flight jobs requeue at their step |
 | `/factory approve <id>` / `reject <id> [why]` | Resolve a job waiting at a gate |
@@ -149,6 +150,14 @@ Agents can queue jobs with the `factory_enqueue` tool when you ask them to. In a
 `add` and `from-tdo` open an editor, then show the full proposed spec, including commands, assumptions, and anything still unresolved. For incomplete specs, the current Pi model can suggest changes using the repo's spec rules and a bounded selection of tracked files from the resolved base. Before anything is sent, Pi asks whether to use the model or continue manually, and lists what goes to the active provider: the draft's title, goal, acceptance criteria, and verify commands (for tdo imports, the goal includes the item's text), plus only the tracked files and check commands that the requested repair needs. Setup commands, paths, base, pipeline, and budget are never sent. The model has no tools and cannot run any of the commands. Questions the model leaves open stay blocking across edits until a fresh review confirms they are answered or you mark them resolved. In the TUI the review scrolls (PgUp/PgDn or the mouse wheel) while the actions stay visible. You can approve a complete spec, edit and review again, save a non-buildable `needs-spec` draft, or discard it. Declining a completion saves the original as `needs-spec`; cancelling writes nothing. Use `/factory edit` to recover saved drafts.
 
 **Spec approval queues a job; it does not authorize execution.** Only a subsequent explicit `/factory drain` authorizes creating worktrees and running setup, build, or verification. Jobs queued or requeued after a drain was authorized wait for another drain, even if the current drain is still running.
+
+### Live monitor
+
+Open `/factory monitor` in interactive Pi. Use **↑/↓** to select a job in the current repo's status groups, **←/→** to select a step run, **PgUp/PgDn** to browse recorded step outcomes, and **l** to toggle the live tail of that run's event log. The tail shows only recent complete events; details show the latest tool reported by the current child step when available.
+
+From details, **a** approves a waiting gate, **r** rejects it, and **t** retries an eligible job at its current step. **c** asks for confirmation before cancelling (**y** to confirm, **n** to decline). A cancelled job's active step may finish and record its cost, but the pipeline won't advance. **b** opens the brief, **w** opens the worktree, and **p** opens the PR using the system opener (`open` on macOS or `xdg-open` on Linux). Unavailable targets and disabled actions are marked in the view.
+
+Spend is recorded spend, not a live estimate. The job cap is the lower of its spec cap (if set) and the effective job cap. Daily spend uses the drain's accounting across all repos: the accumulated cost of jobs updated since local midnight. Caps come from the active drain for this repo when one exists, otherwise from the effective settings. **Esc** or **q** closes the view and stops polling without starting, restarting, or stopping a drain. Opening the monitor does not require trust.
 
 ### Job spec format
 

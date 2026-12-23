@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
@@ -7,6 +8,7 @@ import { PASS, sandbox } from "./helpers.mjs";
 
 const FAKE_GH = fileURLToPath(new URL("./fixtures/fake-gh.mjs", import.meta.url));
 const { enqueue, drain } = await import("../src/factory.ts");
+const { run } = await import("../src/git.ts");
 const { DEFAULT_LIMITS } = await import("../src/limits.ts");
 const { loadDefinition } = await import("../src/definition.ts");
 const { trust } = await import("../src/trust.ts");
@@ -37,29 +39,32 @@ function prSandbox(script) {
   delete process.env.FAKE_GH_FAIL;
   trust(loadDefinition(s.repo));
   const ghCalls = () => (fs.existsSync(ghLog) ? fs.readFileSync(ghLog, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
-  const pushes = [];
-  const runPrGit = async (command, args, { cwd }) => {
-    pushes.push({ command, args, cwd });
+  const prCalls = [];
+  const runPrCommand = async (command, args, options) => {
+    prCalls.push({ command, args, cwd: options.cwd, env: options.env });
+    if (command === "gh") return run(FAKE_GH, args, options);
+    assert.equal(command, "git");
+    assert.equal(args[0], "push");
     return { code: 0, stdout: "", stderr: "", timedOut: false };
   };
-  const go = () => drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, ghCommand: FAKE_GH, runPrGit } });
-  return { ...s, pushes, ghCalls, go };
+  const go = () => drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, runPrCommand } });
+  return { ...s, prCalls, ghCalls, go };
 }
 
 const spec = (title = "feat(greet): add greeting") => normalizeSpec({ title, goal: "Create greet.txt containing a friendly greeting.", acceptance: ["greet.txt says hello"], verify: ["grep -q hello greet.txt"] });
 
-test("a pr step requests a factory-owned push of the job branch and opens a draft PR", async () => {
+test("a pr step requests a push of the committed branch and opens a draft PR", async () => {
   const s = prSandbox({ build: [{ write: { "greet.txt": "hello\n" } }], review: [{ text: PASS }] });
   await enqueue(s.repo, spec());
   const [done] = (await s.go()).finished;
   assert.equal(done.status, "ready", done.result.failure);
   assert.equal(done.result.prUrl, "https://example.com/demo/demo-app/pull/7");
-  assert.deepEqual(s.pushes, [{
-    command: "git",
-    args: ["push", "--force-with-lease", "-u", "origin", `HEAD:refs/heads/${done.result.branch}`],
-    cwd: done.result.worktree,
-  }]);
-  assert.equal(s.git("show", `${done.result.branch}:greet.txt`), "hello");
+  assert.deepEqual(s.prCalls.map(({ command, args }) => [command, ...args.slice(0, command === "git" ? 1 : 2)]), [["git", "push"], ["gh", "pr", "view"], ["gh", "pr", "create"]]);
+  const [push] = s.prCalls;
+  assert.deepEqual(push.args, ["push", "--force-with-lease", "-u", "origin", `HEAD:refs/heads/${done.result.branch}`]);
+  assert.equal(push.cwd, done.result.worktree);
+  assert.equal(push.env, undefined); // The factory command inherits its environment.
+  assert.equal(execFileSync("git", ["show", "HEAD:greet.txt"], { cwd: push.cwd, encoding: "utf8" }), "hello\n");
   const create = s.ghCalls().find((args) => args[1] === "create");
   assert.deepEqual(create.slice(create.indexOf("--title"), create.indexOf("--title") + 2), ["--title", "feat(greet): add greeting"]);
   assert.ok(create.includes("--draft"));
@@ -73,7 +78,8 @@ test("child agents still cannot push, even in a pipeline with a pr step", async 
   await enqueue(s.repo, spec());
   await s.go();
   const build = s.calls().find((call) => call.role === "build");
-  assert.match(build.push, /pushInsteadOf/);
+  assert.equal(build.gitConfigCount, Number(process.env.GIT_CONFIG_COUNT ?? 0) + 1);
+  assert.equal(build.push, "url.factory-push-disabled://.pushInsteadOf");
 });
 
 test("a failing gh is an error with the reason, not a silent pass", async () => {
@@ -129,7 +135,7 @@ test("this repo's draft-pr pipeline rejects an out-of-scope repair before pushin
   let done;
   try {
     await enqueue(s.repo, { ...spec("feat(greet): add greeting"), paths: ["greet.txt"] });
-    [done] = (await drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, ghCommand: FAKE_GH, runPrGit: async (...args) => { pushes.push(args); return { code: 0, stdout: "", stderr: "", timedOut: false }; } } })).finished;
+    [done] = (await drain({ repo: s.repo, limits: DEFAULT_LIMITS, deps: { ...s.deps, runPrCommand: async (command, args, options) => { pushes.push([command, ...args]); return command === "gh" ? run(FAKE_GH, args, options) : { code: 0, stdout: "", stderr: "", timedOut: false }; } } })).finished;
   } finally {
     process.env.PATH = savedPath;
   }

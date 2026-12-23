@@ -27,6 +27,11 @@ export function runsDir(jobId: string): string {
   return path.join(factoryDir(), "runs", jobId);
 }
 
+export function eventLogPath(job: Job, step: string, run: number): string {
+  const retries = job.history.filter((event) => event.status === "queued" && event.note?.startsWith("retry ")).length;
+  return path.join(runsDir(job.id), retries ? `retry-${retries}` : "", `${step}-${run}.events.jsonl`);
+}
+
 function jobPath(id: string): string {
   if (!/^[a-z0-9-]+$/.test(id)) throw new Error(`Invalid job id ${JSON.stringify(id)}.`);
   return path.join(jobsDir(), `${id}.json`);

@@ -12,7 +12,7 @@ const { createJiti } = requireFromPi("jiti");
 const extension = await createJiti(import.meta.url).import("../extensions/factory.ts");
 delete process.env.PI_FACTORY_CHILD;
 
-function harness({ edits = [], choices = [], complete, backlog, consent = [] } = {}) {
+function harness({ edits = [], choices = [], complete, backlog, consent = [], child = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "factory-ext-")));
   process.env.PI_FACTORY_DIR = path.join(dir, "state");
   process.env.PI_AGENT_DIR = path.join(dir, "agent");
@@ -85,7 +85,15 @@ function harness({ edits = [], choices = [], complete, backlog, consent = [] } =
       },
     },
   };
-  extension.default(pi);
+  const inheritedChild = process.env.PI_FACTORY_CHILD;
+  if (child) process.env.PI_FACTORY_CHILD = "1";
+  else delete process.env.PI_FACTORY_CHILD;
+  try {
+    extension.default(pi);
+  } finally {
+    if (inheritedChild === undefined) delete process.env.PI_FACTORY_CHILD;
+    else process.env.PI_FACTORY_CHILD = inheritedChild;
+  }
   const emit = async (name, event) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); return event; };
   /** Every model request must be tool-free and uncached; returns the recorded requests. */
   const requests = (count) => {
@@ -115,14 +123,9 @@ test("registers /factory and the factory_enqueue tool", () => {
 });
 
 test("does nothing inside a factory child", () => {
-  process.env.PI_FACTORY_CHILD = "1";
-  try {
-    const h = harness();
-    assert.equal(h.commands.size, 0);
-    assert.equal(h.tools.length, 0);
-  } finally {
-    delete process.env.PI_FACTORY_CHILD;
-  }
+  const h = harness({ child: true });
+  assert.equal(h.commands.size, 0);
+  assert.equal(h.tools.length, 0);
 });
 
 test("/factory add reviews a complete editor spec before queueing; it does not execute", async () => {

@@ -85,6 +85,7 @@ export function retry(job: Job, options: { fromStart?: boolean } = {}): Job {
 }
 
 export function cancel(job: Job): Job {
+  Object.assign(job, loadJob(job.id));
   if (TERMINAL_STATUSES.includes(job.status)) throw new Error(`Job ${job.id} is already ${job.status}.`);
   return setStatus(job, "cancelled", "cancelled by user");
 }
